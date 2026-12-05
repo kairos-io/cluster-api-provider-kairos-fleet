@@ -5,7 +5,7 @@ go 1.26.0
 godebug default=go1.23
 
 require (
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	k8s.io/api v0.35.4
 	k8s.io/apimachinery v0.35.4
