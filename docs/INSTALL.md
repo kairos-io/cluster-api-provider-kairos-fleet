@@ -60,7 +60,7 @@ alongside each other in the same release: `infrastructure-components.yaml`
 `cluster-template.yaml` (the default `clusterctl generate cluster` template).
 The release also carries an SBOM, `sbom.spdx.json`, which clusterctl does not
 read. Point `url` at a specific tag instead of `latest` to pin a version, for
-example `.../releases/v0.1.4/infrastructure-components.yaml`.
+example `.../releases/v0.1.5/infrastructure-components.yaml`.
 
 This is clusterctl's URL form, not a browser download link: there is no
 `download/` segment. clusterctl reads the path as

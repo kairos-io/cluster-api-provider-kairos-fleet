@@ -19,9 +19,9 @@ that phone home to AuroraBoot.
 ## Status
 
 **Latest release:**
-[`v0.1.4`](https://github.com/kairos-io/cluster-api-provider-kairos-fleet/releases/tag/v0.1.4).
+[`v0.1.5`](https://github.com/kairos-io/cluster-api-provider-kairos-fleet/releases/tag/v0.1.5).
 Pre-1.0: the `v1alpha1` API may still change before v1.0. Read the
-[v0.1.4 release notes](docs/release-notes/v0.1.4.md) before installing or
+[v0.1.5 release notes](docs/release-notes/v0.1.5.md) before installing or
 upgrading. Do not use `v0.1.0-beta.1`, which cannot be installed with
 `clusterctl`; v0.1.0 was the first usable release.
 
@@ -30,8 +30,8 @@ The exercised topology is a single control-plane machine plus a
 It has been validated end to end on real hardware for both k3s and k0s
 workload clusters, together with the [Kairos bootstrap and control-plane
 providers](https://github.com/kairos-io/cluster-api-provider-kairos) at
-v0.1.3. That validation predates this provider's v0.1.4, whose fixes are
-covered by the unit and envtest suites rather than a new hardware run. This
+v0.1.3. That validation predates this provider's v0.1.4 and v0.1.5, whose fixes
+are covered by the unit and envtest suites rather than a new hardware run. This
 repository records no hardware validation with a later release of the Kairos
 bootstrap and control-plane providers. Nothing in this provider limits the
 number of control-plane machines, but a control plane of more than one
