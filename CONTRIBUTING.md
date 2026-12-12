@@ -5,7 +5,7 @@
 
 ## Development setup
 
-Requires Go 1.26 or newer, the `go` directive in `go.mod`; CI and the release
+Requires Go 1.26.7 or newer, the `go` directive in `go.mod`; CI and the release
 image build with Go 1.27. Clone the repository and use the `Makefile` targets:
 
 ```bash

@@ -7,6 +7,31 @@ Entries are grouped by Added, Changed, Fixed, Security, and Breaking as
 needed; see [docs/release-notes/](docs/release-notes/) for the fuller
 narrative behind each release.
 
+## [v0.1.5] - 2026-12-12
+
+A security and fix release. No CRD schema change and no migration steps from
+v0.1.4. See the [v0.1.5 release notes](docs/release-notes/v0.1.5.md).
+
+### Security
+
+- The builder image moves from Go 1.27.4 to Go 1.27.5 and
+  `golang.org/x/net` from v0.62.0 to v0.64.0. govulncheck reports GO-2026-7037,
+  GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052 as
+  reachable from the v0.1.4 manager through its AuroraBoot client, and nothing
+  on v0.1.5. (#72, #78, #79)
+
+### Fixed
+
+- `status.initialization.provisioned` on `KairosFleetMachine` and
+  `KairosFleetCluster` stays `true` once set, as the Cluster API contract
+  expects; the `Ready` condition reports the current state. (#67)
+
+### Changed
+
+- CRD and API docs for `providerID`, `provisioned` and the failure fields are
+  corrected; no schema change. (#67)
+- Building from source needs Go 1.26.7 or later (`go.mod`). (#80)
+
 ## [v0.1.4] - 2026-11-14
 
 A fix release for the `KairosFleetMachine` controller. No CRD or API change
