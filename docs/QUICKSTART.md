@@ -99,7 +99,7 @@ restart the phonehome agent so it picks up the change:
 systemctl restart kairos-agent-phonehome
 ```
 
-## 1. Create the AuroraBoot admin-token Secret
+## 1. Create the AuroraBoot admin-token and login Secrets
 
 The `KairosFleetCluster` references a Secret holding the AuroraBoot admin
 bearer token. Create it in the namespace the cluster will live in, before
@@ -116,6 +116,22 @@ Do not put the token in a manifest that gets committed to version control.
 `$AURORABOOT_ADMIN_TOKEN` should come from your own secret store or shell
 environment.
 
+Both `KairosConfigTemplate`s in the default template also reference a node
+login password. The Kairos bootstrap webhook rejects a `KairosConfig` without a
+login, and you need it to read the k3s token in step 5. Create it in the same
+namespace:
+
+```bash
+kubectl create secret generic demo-user-password \
+  --namespace demo \
+  --from-literal=password="$(openssl rand -base64 32)"
+```
+
+The name is `${CLUSTER_NAME}-user-password` by default; set
+`KAIROS_USER_PASSWORD_SECRET` to use another. To log in with a key instead,
+edit the generated `KairosConfigTemplate`s to set `sshPublicKey` or
+`githubUser` and drop `userPasswordSecretRef`.
+
 ## 2. Set the cluster variables
 
 `clusterctl generate cluster` reads these from the environment or its
@@ -131,6 +147,8 @@ Of the rest, all but `CLUSTER_NAME`, `AURORABOOT_URL`, and
 | `CLUSTER_NAME` | (required) | Name stamped onto the Cluster and its infrastructure/control-plane/bootstrap resources. |
 | `AURORABOOT_URL` | (required) | Base URL of the AuroraBoot fleet API, for example `https://auroraboot.example.com:8080`. |
 | `AURORABOOT_TOKEN_SECRET` | `auroraboot-admin-token` | Name of the Secret created in step 1. |
+| `KAIROS_USER_NAME` | `kairos` | Login user created on every node. |
+| `KAIROS_USER_PASSWORD_SECRET` | `${CLUSTER_NAME}-user-password` | Name of the Secret holding that user's password (key `password`), referenced by both `KairosConfigTemplate`s. Not created automatically; see step 1. |
 | `K3S_TOKEN_SECRET_NAME` | `${CLUSTER_NAME}-k3s-token` | Name of the Secret holding the k3s server token, referenced by the worker `KairosConfigTemplate`'s `k3sTokenSecretRef` (key `token`). Not created automatically; see step 5. |
 | `CONTROL_PLANE_ENDPOINT_HOST` | (required) | Host of the workload cluster's API endpoint. |
 | `CONTROL_PLANE_ENDPOINT_PORT` | `6443` | Port of the workload cluster's API endpoint. |
