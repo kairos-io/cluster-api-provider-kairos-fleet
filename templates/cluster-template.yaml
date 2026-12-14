@@ -79,10 +79,11 @@ spec:
   version: ${KUBERNETES_VERSION}
   distribution: k3s
   machineTemplate:
-    infrastructureRef:
-      apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
-      kind: KairosFleetMachineTemplate
-      name: ${CLUSTER_NAME}-control-plane
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: KairosFleetMachineTemplate
+        name: ${CLUSTER_NAME}-control-plane
   kairosConfigTemplate:
     name: ${CLUSTER_NAME}-control-plane
 ---

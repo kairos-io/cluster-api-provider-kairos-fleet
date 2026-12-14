@@ -86,6 +86,7 @@ The names in parentheses are the `clusterctl` provider names. See
 | Kubernetes, management cluster | v1.32 to v1.36, the Cluster API v1.13 range (v1.36 needs Cluster API v1.13.1 or later). CI runs the envtest suite against v1.35; [CONTRIBUTING.md](CONTRIBUTING.md#tests) lists what each test covers. |
 | Kubernetes, workload cluster | Chosen per cluster. Supported range v1.30 to v1.36 (Cluster API v1.13), further bounded by the k3s or k0s version the chosen Kairos image ships. |
 | Kairos | v4.1.2, the version validated on hardware |
+| Kairos bootstrap and control-plane providers | v0.3.0 or later (`cluster-api-provider-kairos`, `clusterctl` name `kairos-io`). The cluster template sets `KairosControlPlane.spec.machineTemplate.spec.infrastructureRef`, which v0.3.0 added. |
 | Distribution | k3s and k0s. Both were validated on real hardware; k3s is the reference path and the most exercised. The distribution is chosen in the Kairos bootstrap provider's resources, not in this provider's. |
 | AuroraBoot | v0.27.0 or later, the first release with the group claim and release endpoints this provider calls. It uses the fleet API (`/api/v1`): group list and claim, node get, the `apply-cloud-config` and `reboot` node commands and their outcome, and release. |
 | Provider API | v1alpha1 (`infrastructure.cluster.x-k8s.io`) |
