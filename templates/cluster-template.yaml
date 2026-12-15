@@ -14,9 +14,12 @@
 # registered in clusterctl.yaml (same page). Nodes are claimed from AuroraBoot
 # groups.
 #
-# The cluster needs two Secrets in its namespace:
+# The cluster needs three Secrets in its namespace:
 #   - the AuroraBoot admin token (AURORABOOT_TOKEN_SECRET, key `token`), before
 #     this is applied;
+#   - the node login password (KAIROS_USER_PASSWORD_SECRET, key `password`),
+#     before this is applied. Both KairosConfigTemplates reference it, and it is
+#     also how you log in to read the k3s token below;
 #   - the k3s server token the worker KairosConfigTemplate references
 #     (K3S_TOKEN_SECRET_NAME, key `token`), whose value is
 #     /var/lib/rancher/k3s/server/token read from the control-plane node. Create
@@ -104,6 +107,16 @@ spec:
   template:
     spec:
       distribution: k3s
+      kubernetesVersion: ${KUBERNETES_VERSION}
+      # Every KairosConfig needs a login, or the bootstrap webhook rejects it.
+      # The password comes from the Secret named by KAIROS_USER_PASSWORD_SECRET
+      # (see the header). To log in with a key instead, set sshPublicKey or
+      # githubUser and drop userPasswordSecretRef.
+      userName: ${KAIROS_USER_NAME:=kairos}
+      userPasswordSecretRef:
+        name: ${KAIROS_USER_PASSWORD_SECRET:=${CLUSTER_NAME}-user-password}
+      userGroups:
+        - admin
 ---
 apiVersion: cluster.x-k8s.io/v1beta2
 kind: MachineDeployment
@@ -148,6 +161,16 @@ spec:
       # K3S_TOKEN_SECRET_NAME (see the header and docs/QUICKSTART.md, step 5).
       role: worker
       distribution: k3s
+      kubernetesVersion: ${KUBERNETES_VERSION}
+      # Every KairosConfig needs a login, or the bootstrap webhook rejects it.
+      # The password comes from the Secret named by KAIROS_USER_PASSWORD_SECRET
+      # (see the header). To log in with a key instead, set sshPublicKey or
+      # githubUser and drop userPasswordSecretRef.
+      userName: ${KAIROS_USER_NAME:=kairos}
+      userPasswordSecretRef:
+        name: ${KAIROS_USER_PASSWORD_SECRET:=${CLUSTER_NAME}-user-password}
+      userGroups:
+        - admin
       k3sTokenSecretRef:
         name: ${K3S_TOKEN_SECRET_NAME:=${CLUSTER_NAME}-k3s-token}
         key: token
