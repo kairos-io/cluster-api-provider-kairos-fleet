@@ -232,9 +232,19 @@ until you create it, and its value is the k3s server token read from the
 control-plane node, so create it once the control-plane `KairosFleetMachine`
 reaches `Provisioned` in step 4 above:
 
+Log in as the `kairos` user (`KAIROS_USER_NAME`). The password is the random
+one from step 1; read it back with:
+
+```bash
+kubectl get secret "${CLUSTER_NAME}-user-password" --namespace demo \
+  -o jsonpath='{.data.password}' | base64 -d
+```
+
+The token file is readable by root only, so use `sudo`:
+
 ```bash
 # On the control-plane node (SSH, console, or however you reach it):
-cat /var/lib/rancher/k3s/server/token
+sudo cat /var/lib/rancher/k3s/server/token
 ```
 
 ```bash
