@@ -1197,8 +1197,9 @@ func TestMachineReconcile_NeverProvisionedMachineReportsFalseWhileWaiting(t *tes
 }
 
 // An AuroraBoot call that fails for any reason other than the waits handled above
-// (group not found, no capacity) is returned so the reconcile backs off. The Ready
-// condition still has to move off the reason an earlier pass left behind.
+// (group not found, no capacity) is returned so the reconcile backs off, and the
+// Ready condition names the failed request instead of the reason an earlier pass
+// left behind.
 func TestMachineReconcile_AuroraBootErrorUpdatesReady(t *testing.T) {
 	apiErr := &fleet.APIError{StatusCode: http.StatusBadGateway, ErrorMsg: "upstream unavailable"}
 	cases := []struct {
@@ -1249,7 +1250,7 @@ func TestMachineReconcile_AuroraBootErrorUpdatesReady(t *testing.T) {
 			}); err == nil {
 				t.Fatal("expected the AuroraBoot error to be returned so the reconcile backs off")
 			}
-			assertNotReady(t, c, "WaitingForBootstrapData", "bootstrap data secret")
+			assertNotReady(t, c, "AuroraBootRequestFailed", apiErr.Error())
 		})
 	}
 }
