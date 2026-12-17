@@ -148,6 +148,10 @@ func (c *httpClient) Reboot(ctx context.Context, nodeID string) (*Command, error
 	return c.sendCommand(ctx, nodeID, CommandReboot, nil)
 }
 
+func (c *httpClient) Upgrade(ctx context.Context, nodeID, source string) (*Command, error) {
+	return c.sendCommand(ctx, nodeID, CommandUpgrade, map[string]string{UpgradeSourceArg: source})
+}
+
 func (c *httpClient) sendCommand(ctx context.Context, nodeID, command string, args map[string]string) (*Command, error) {
 	var out commandDTO
 	body := createCommandDTO{Command: command, Args: args}
@@ -263,6 +267,12 @@ type nodeDTO struct {
 	ClaimKey      *string      `json:"claimKey,omitempty"`
 	LastHeartbeat *time.Time   `json:"lastHeartbeat,omitempty"`
 	Addresses     []addressDTO `json:"addresses,omitempty"`
+
+	BootState          string            `json:"bootState,omitempty"`
+	OSRelease          map[string]string `json:"osRelease,omitempty"`
+	UpgradeState       string            `json:"upgradeState,omitempty"`
+	UpgradeRequestedAt *time.Time        `json:"upgradeRequestedAt,omitempty"`
+	LastUpgrade        *time.Time        `json:"lastUpgrade,omitempty"`
 }
 
 // addressDTO mirrors AuroraBoot's store.NodeAddress.
@@ -280,6 +290,12 @@ func (d *nodeDTO) toNode() *Node {
 		Phase:         d.Phase,
 		ClaimKey:      d.ClaimKey,
 		LastHeartbeat: d.LastHeartbeat,
+
+		BootState:          d.BootState,
+		OSRelease:          d.OSRelease,
+		UpgradeState:       d.UpgradeState,
+		UpgradeRequestedAt: d.UpgradeRequestedAt,
+		LastUpgrade:        d.LastUpgrade,
 	}
 	for _, a := range d.Addresses {
 		n.Addresses = append(n.Addresses, NodeAddress(a))

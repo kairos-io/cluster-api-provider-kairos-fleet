@@ -192,6 +192,28 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 
 	// 3. Apply the bootstrap cloud-config (once) — passed through unmodified.
 	if fleetMachine.Annotations[cloudConfigAppliedAnnotation] != cloudConfigAppliedValue {
+		// A node that runs another image than spec.osImage is upgraded first, so it
+		// joins the cluster on the image its machine names and is not rebooted into
+		// another one once it has joined.
+		if fleetMachine.Spec.OSImage != nil {
+			node, err := fc.GetNode(ctx, nodeID)
+			if err != nil {
+				if fleet.IsNotFound(err) {
+					r.fail(fleetMachine, "NodeMissing", fmt.Sprintf("Claimed AuroraBoot node %s no longer exists", nodeID))
+					return ctrl.Result{}, nil
+				}
+				return ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
+			}
+			done, res, err := r.reconcileOSImage(ctx, fc, fleetMachine, node)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if !done {
+				cond := meta.FindStatusCondition(fleetMachine.Status.Conditions, infrav1.OSImageUpToDateCondition)
+				r.notReady(fleetMachine, cond.Reason, cond.Message)
+				return res, nil
+			}
+		}
 		if wait := retryWait(fleetMachine, time.Now()); wait > 0 {
 			log.Info("Waiting before queuing a fresh apply-cloud-config after a failed one", "nodeID", nodeID, "retryIn", wait.Round(time.Second))
 			return ctrl.Result{RequeueAfter: wait}, nil
@@ -271,6 +293,16 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		return ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
+	// A provisioned machine whose spec.osImage changed is upgraded in place. While
+	// the node installs the image and reboots, Ready keeps its value: the machine
+	// is still provisioned, and OSImageUpToDate says what is happening.
+	if ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
+		done, res, err := r.reconcileOSImage(ctx, fc, fleetMachine, node)
+		if err != nil || !done {
+			return res, err
+		}
+	}
+
 	if !r.rejoinedAfterReboot(fleetMachine, node) {
 		// The reboot is a phonehome command in its own right, gated by the node's
 		// own allowed_commands policy, so a node that accepted apply-cloud-config
@@ -307,6 +339,9 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	fleetMachine.Spec.ProviderID = ptr.To(providerID)
 	fleetMachine.Status.Addresses = addressesFromNode(node)
 	fleetMachine.Status.Initialization.Provisioned = ptr.To(true)
+	if _, _, err := r.reconcileOSImage(ctx, fc, fleetMachine, node); err != nil {
+		return ctrl.Result{}, err
+	}
 	meta.SetStatusCondition(&fleetMachine.Status.Conditions, metav1.Condition{
 		Type:               clusterv1.ReadyCondition,
 		Status:             metav1.ConditionTrue,
