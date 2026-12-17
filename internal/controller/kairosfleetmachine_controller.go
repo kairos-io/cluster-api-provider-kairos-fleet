@@ -166,7 +166,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 				r.notReady(fleetMachine, "GroupNotFound", fmt.Sprintf("spec.group %q does not match any AuroraBoot group", fleetMachine.Spec.Group))
 				return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
 			}
-			return ctrl.Result{}, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err)
+			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err))
 		}
 
 		node, err := fc.Claim(ctx, groupID, claimKey)
@@ -176,7 +176,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 				r.notReady(fleetMachine, "WaitingForCapacity", fmt.Sprintf("Waiting for an available node in group %q", fleetMachine.Spec.Group))
 				return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
 			}
-			return ctrl.Result{}, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err)
+			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err))
 		}
 		annotations.AddAnnotations(fleetMachine, map[string]string{
 			infrav1.NodeIDAnnotation: node.ID,
@@ -203,7 +203,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		cmd, err := fc.ApplyCloudConfig(ctx, nodeID, data)
 		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("applying cloud-config to node %s: %w", nodeID, err)
+			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("applying cloud-config to node %s: %w", nodeID, err))
 		}
 		applied := map[string]string{cloudConfigAppliedAnnotation: cloudConfigAppliedValue}
 		if cmd != nil && cmd.ID != "" {
@@ -602,6 +602,13 @@ func (r *KairosFleetMachineReconciler) bootstrapData(ctx context.Context, machin
 		return "", fmt.Errorf("bootstrap data secret %s has no %q key", key, bootstrapDataSecretKey)
 	}
 	return string(data), nil
+}
+
+// auroraBootFailed reports a failed AuroraBoot request on the Ready condition and
+// returns err, so the reconcile still backs off.
+func (r *KairosFleetMachineReconciler) auroraBootFailed(fleetMachine *infrav1.KairosFleetMachine, err error) error {
+	r.notReady(fleetMachine, "AuroraBootRequestFailed", err.Error())
+	return err
 }
 
 func (r *KairosFleetMachineReconciler) notReady(fleetMachine *infrav1.KairosFleetMachine, reason, message string) {
