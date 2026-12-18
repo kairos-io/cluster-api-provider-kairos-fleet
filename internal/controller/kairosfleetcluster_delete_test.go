@@ -26,6 +26,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	infrav1 "github.com/kairos-io/cluster-api-provider-kairos-fleet/api/v1alpha1"
 	"github.com/kairos-io/cluster-api-provider-kairos-fleet/internal/fleet"
@@ -79,37 +80,47 @@ func kfcGone(t *testing.T, c client.Client) bool {
 	return false
 }
 
-// Documents the bug in kairos-io/kairos#6356 as it behaves today: a deleting
-// KairosFleetCluster drops its finalizer at once even though a KairosFleetMachine
-// of the same cluster still holds a claimed node and has not been released.
-// When the bug is fixed this assertion flips: the finalizer must stay until no
-// machine of the cluster is left.
-func TestClusterReconcile_Bug6356_DropsFinalizerWhileMachinesRemain(t *testing.T) {
+// A deleting KairosFleetCluster keeps its finalizer while a KairosFleetMachine of
+// the same cluster is left, and drops it once that machine has released its node
+// and gone.
+func TestClusterReconcile_KeepsFinalizerWhileMachinesRemain(t *testing.T) {
 	fc := &fleet.FakeClient{}
 	mr, c := newReconciler(t, fc, clusterDeletingFixture())
 	cr := &KairosFleetClusterReconciler{Client: c, Scheme: mr.Scheme, FleetClientFactory: mr.FleetClientFactory}
 
-	// The machine is still there, with its node claimed.
 	if kfm := getKFM(t, c); kfm.Annotations[infrav1.NodeIDAnnotation] != testNodeID {
 		t.Fatalf("fixture: machine has no claimed node: %+v", kfm.Annotations)
 	}
 
 	reconcileKFC(t, cr)
 
-	if !kfcGone(t, c) {
-		t.Fatalf("current behaviour changed: KairosFleetCluster still present after delete reconcile with a machine remaining")
+	if kfcGone(t, c) {
+		t.Fatalf("KairosFleetCluster removed while a machine of its cluster remains")
 	}
-	// The machine is untouched and still waiting for its release.
+	kfc := &infrav1.KairosFleetCluster{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "fc"}, kfc); err != nil {
+		t.Fatalf("get KairosFleetCluster: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(kfc, infrav1.KairosFleetClusterFinalizer) {
+		t.Fatalf("finalizer dropped while a machine remains: %v", kfc.Finalizers)
+	}
 	getKFM(t, c)
 	if len(fc.Releases) != 0 {
 		t.Fatalf("unexpected release: %+v", fc.Releases)
 	}
+
+	reconcileKFM(t, mr)
+	assertKFMGone(t, c)
+
+	reconcileKFC(t, cr)
+	if !kfcGone(t, c) {
+		t.Fatalf("KairosFleetCluster still present once no machine of its cluster is left")
+	}
 }
 
-// Ordering half of the same bug: once the KairosFleetCluster is gone, the machine's
-// delete cannot resolve the AuroraBoot connection, removes its finalizer and never
-// calls Release, so the node keeps its claimKey in AuroraBoot.
-func TestClusterThenMachineDelete_Bug6356_NodeIsNeverReleased(t *testing.T) {
+// With the cluster and its machine deleted together, the machine still reaches
+// AuroraBoot through the KairosFleetCluster and releases its node exactly once.
+func TestClusterThenMachineDelete_ReleasesNode(t *testing.T) {
 	fc := &fleet.FakeClient{}
 	mr, c := newReconciler(t, fc, clusterDeletingFixture())
 	cr := &KairosFleetClusterReconciler{Client: c, Scheme: mr.Scheme, FleetClientFactory: mr.FleetClientFactory}
@@ -118,7 +129,32 @@ func TestClusterThenMachineDelete_Bug6356_NodeIsNeverReleased(t *testing.T) {
 	reconcileKFM(t, mr)
 
 	assertKFMGone(t, c)
-	if len(fc.Releases) != 0 {
-		t.Fatalf("current behaviour changed: expected no release, got %+v", fc.Releases)
+	if len(fc.Releases) != 1 || fc.Releases[0].NodeID != testNodeID || fc.Releases[0].ClaimKey != "kfm-uid" {
+		t.Fatalf("expected one release of %s with claim key kfm-uid, got %+v", testNodeID, fc.Releases)
+	}
+}
+
+// A KairosFleetMachine maps to the KairosFleetCluster named by its Cluster's
+// infrastructureRef, so the cluster is reconciled again when a machine goes away.
+func TestFleetMachineToFleetCluster(t *testing.T) {
+	objs := clusterDeletingFixture()
+	for _, o := range objs {
+		if cl, ok := o.(*clusterv1.Cluster); ok {
+			cl.Spec.InfrastructureRef.APIGroup = infrav1.GroupVersion.Group
+		}
+	}
+	mr, c := newReconciler(t, &fleet.FakeClient{}, objs)
+	cr := &KairosFleetClusterReconciler{Client: c, Scheme: mr.Scheme}
+
+	kfm := getKFM(t, c)
+	got := cr.fleetMachineToFleetCluster(context.Background(), kfm)
+	want := types.NamespacedName{Namespace: testNS, Name: "fc"}
+	if len(got) != 1 || got[0].NamespacedName != want {
+		t.Fatalf("expected a request for %s, got %+v", want, got)
+	}
+
+	delete(kfm.Labels, clusterv1.ClusterNameLabel)
+	if got := cr.fleetMachineToFleetCluster(context.Background(), kfm); len(got) != 0 {
+		t.Fatalf("expected no request for a machine without the cluster-name label, got %+v", got)
 	}
 }
