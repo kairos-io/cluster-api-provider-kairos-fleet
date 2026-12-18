@@ -72,7 +72,8 @@ type KairosFleetMachineReconciler struct {
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetmachines/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetmachines/finalizers,verbs=update
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetclusters,verbs=get;list;watch
-// +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines;machines/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines/status,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
 // Reconcile drives the KairosFleetMachine state machine: wait for bootstrap data,
@@ -162,7 +163,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 
 	// 3. Apply the bootstrap cloud-config (once) — passed through unmodified.
 	if fleetMachine.Annotations[cloudConfigAppliedAnnotation] != cloudConfigAppliedValue {
-		if ready, res, err := r.upgradeBeforeJoin(ctx, fc, fleetMachine, nodeID); err != nil || !ready {
+		if ready, res, err := r.upgradeBeforeJoin(ctx, fc, fleetMachine, machine, nodeID); err != nil || !ready {
 			return res, err
 		}
 		if wait := retryWait(fleetMachine, time.Now()); wait > 0 {
@@ -244,7 +245,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		return ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
-	if done, res, err := r.upgradeInPlace(ctx, fc, fleetMachine, node); err != nil || !done {
+	if done, res, err := r.upgradeInPlace(ctx, fc, fleetMachine, machine, node); err != nil || !done {
 		return res, err
 	}
 
@@ -284,7 +285,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	fleetMachine.Spec.ProviderID = ptr.To(providerID)
 	fleetMachine.Status.Addresses = addressesFromNode(node)
 	fleetMachine.Status.Initialization.Provisioned = ptr.To(true)
-	if _, _, err := r.reconcileOSImage(ctx, fc, fleetMachine, node); err != nil {
+	if _, _, err := r.reconcileOSImage(ctx, fc, fleetMachine, machine, node); err != nil {
 		return ctrl.Result{}, err
 	}
 	meta.SetStatusCondition(&fleetMachine.Status.Conditions, metav1.Condition{
@@ -339,7 +340,7 @@ func (r *KairosFleetMachineReconciler) claimNode(ctx context.Context, fc fleet.C
 // its bootstrap cloud-config is applied, so it joins the cluster on the image its machine names
 // and is not rebooted into another one once it has joined. It reports whether the node is ready
 // for its cloud-config.
-func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, nodeID string) (bool, ctrl.Result, error) {
+func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, machine *clusterv1.Machine, nodeID string) (bool, ctrl.Result, error) {
 	if fleetMachine.Spec.OSImage == nil {
 		return true, ctrl.Result{}, nil
 	}
@@ -351,7 +352,7 @@ func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc
 		}
 		return false, ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
-	done, res, err := r.reconcileOSImage(ctx, fc, fleetMachine, node)
+	done, res, err := r.reconcileOSImage(ctx, fc, fleetMachine, machine, node)
 	if err != nil {
 		return false, ctrl.Result{}, err
 	}
@@ -365,11 +366,11 @@ func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc
 // upgradeInPlace upgrades a provisioned machine whose spec.osImage changed, and reports whether
 // it is on its image. While the node installs the image and reboots, Ready keeps its value: the
 // machine is still provisioned, and OSImageUpToDate says what is happening.
-func (r *KairosFleetMachineReconciler) upgradeInPlace(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, node *fleet.Node) (bool, ctrl.Result, error) {
+func (r *KairosFleetMachineReconciler) upgradeInPlace(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, machine *clusterv1.Machine, node *fleet.Node) (bool, ctrl.Result, error) {
 	if !ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
 		return true, ctrl.Result{}, nil
 	}
-	return r.reconcileOSImage(ctx, fc, fleetMachine, node)
+	return r.reconcileOSImage(ctx, fc, fleetMachine, machine, node)
 }
 
 // reconcileDelete releases the claimed node and removes the finalizer. It returns

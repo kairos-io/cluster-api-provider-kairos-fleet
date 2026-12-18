@@ -1,0 +1,26 @@
+# Serves the in-place update runtime extension on 9444 with the certificate from
+# config/extension.
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --runtime-extension-port=9444
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --runtime-extension-cert-dir=/tmp/k8s-runtime-extension/serving-certs
+- op: add
+  path: /spec/template/spec/containers/0/ports/-
+  value:
+    containerPort: 9444
+    name: runtime-ext
+    protocol: TCP
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    mountPath: /tmp/k8s-runtime-extension/serving-certs
+    name: runtime-extension-cert
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: runtime-extension-cert
+    secret:
+      secretName: runtime-extension-cert

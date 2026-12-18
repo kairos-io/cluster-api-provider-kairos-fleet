@@ -43,6 +43,10 @@ const (
 	// OSImageUpgradingReason: an upgrade to spec.osImage was sent and the node has not
 	// come back on it yet.
 	OSImageUpgradingReason = "Upgrading"
+	// OSImageWaitingForControlPlaneReason: a worker's upgrade waits until every
+	// control-plane machine of its cluster has a Kubernetes version at least the
+	// worker's, so a worker never runs a newer k0s than its control plane.
+	OSImageWaitingForControlPlaneReason = "WaitingForControlPlane"
 	// OSImageUpgradeFailedReason: the upgrade failed on the node, or the node booted its
 	// previous image from the passive slot. The controller does not send that upgrade
 	// again; a new spec.osImage.version starts another.

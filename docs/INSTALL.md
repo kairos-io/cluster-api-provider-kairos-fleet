@@ -28,6 +28,8 @@ not needed there.
 - Network access from your workstation (or wherever `clusterctl init` runs)
   to `github.com`, to fetch the release assets, or a local/air-gapped
   clusterctl override repository if you mirror releases internally.
+- cert-manager, which issues the certificate of the provider's runtime extension for in-place
+  updates ([IN-PLACE-UPDATES.md](IN-PLACE-UPDATES.md)). `clusterctl init` installs it if it's missing.
 - AuroraBoot v0.27.0 or later, the first release with the group claim and
   release endpoints this provider calls.
 - AuroraBoot nodes enrolled with a `phonehome.allowed_commands` policy that
