@@ -570,10 +570,10 @@ func connectionNotReadyReason(err error) string {
 // fleetClientForDelete resolves a fleet.Client for the release-on-delete path. It
 // reports every failure as an error, where fleetClientFor folds a missing
 // KairosFleetCluster and an unusable connection into "wait and retry". On delete
-// that distinction matters: the InfraCluster removes its own finalizer as soon as it
-// is deleted (it owns no external infrastructure), so it and its Secret can already
-// be gone while machines are still terminating, and waiting for them is waiting
-// forever.
+// that distinction matters: the InfraCluster keeps its finalizer only while machines
+// carrying its cluster-name label remain, and nothing holds back its admin-token
+// Secret, so either can already be gone while a machine is still terminating, and
+// waiting for them is waiting forever.
 func (r *KairosFleetMachineReconciler) fleetClientForDelete(ctx context.Context, cluster *clusterv1.Cluster) (fleet.Client, error) {
 	fleetCluster := &infrav1.KairosFleetCluster{}
 	key := types.NamespacedName{Namespace: cluster.Namespace, Name: cluster.Spec.InfrastructureRef.Name}

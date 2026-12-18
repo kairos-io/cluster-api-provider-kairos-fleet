@@ -556,9 +556,9 @@ func assertKFMGone(t *testing.T, c client.Client) {
 	}
 }
 
-// The KairosFleetCluster controller removes its own finalizer as soon as it is
-// deleted, so the InfraCluster can be gone while machines are still terminating.
-// Waiting for it would strand the Machine, and the whole Cluster delete behind it.
+// The InfraCluster can still be gone while a machine is terminating, for one
+// without the cluster-name label the KairosFleetCluster waits for. Waiting for it
+// would strand the Machine, and the whole Cluster delete behind it.
 func TestMachineReconcile_DeletesWhenInfraClusterIsGone(t *testing.T) {
 	fc := &fleet.FakeClient{}
 	r, c := newReconciler(t, fc, deletingFixture("fc"))
