@@ -44,11 +44,11 @@ type reportedNode struct {
 	node fleet.Node
 }
 
-func newReportedNode(version, bootState string) *reportedNode {
+func newReportedNode(version string) *reportedNode {
 	hb := time.Now().Add(time.Hour)
 	return &reportedNode{node: fleet.Node{
 		ID: testNodeID, Hostname: testHostname, Phase: fleet.PhaseOnline, LastHeartbeat: &hb,
-		BootState: bootState, OSRelease: map[string]string{fleet.OSReleaseVersion: version},
+		BootState: fleet.BootStateActive, OSRelease: map[string]string{fleet.OSReleaseVersion: version},
 	}}
 }
 
@@ -113,7 +113,7 @@ func osImageCondition(t *testing.T, kfm *infrav1.KairosFleetMachine) *metav1.Con
 }
 
 func TestOSImage_UpgradesANewlyClaimedNodeBeforeBootstrap(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}
 	r, c := newReconciler(t, fc, claimedFixture(osImage(testImageV2, testSourceV2)))
 
@@ -143,7 +143,7 @@ func TestOSImage_UpgradesANewlyClaimedNodeBeforeBootstrap(t *testing.T) {
 }
 
 func TestOSImage_BootstrapsANodeAlreadyOnItsImage(t *testing.T) {
-	node := newReportedNode(testImageV2, fleet.BootStateActive)
+	node := newReportedNode(testImageV2)
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}
 	r, _ := newReconciler(t, fc, claimedFixture(osImage(testImageV2, testSourceV2)))
 
@@ -154,7 +154,7 @@ func TestOSImage_BootstrapsANodeAlreadyOnItsImage(t *testing.T) {
 }
 
 func TestOSImage_UpgradesAProvisionedMachineInPlace(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}
 	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
 
@@ -192,7 +192,7 @@ func TestOSImage_UpgradesAProvisionedMachineInPlace(t *testing.T) {
 }
 
 func TestOSImage_WaitsForAnOfflineNodeBeforeSendingAnUpgrade(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	node.set(func(n *fleet.Node) { n.Phase = fleet.PhaseOffline })
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}
 	r, _ := newReconciler(t, fc, claimedFixture(osImage(testImageV2, testSourceV2)))
@@ -204,7 +204,7 @@ func TestOSImage_WaitsForAnOfflineNodeBeforeSendingAnUpgrade(t *testing.T) {
 }
 
 func TestOSImage_ReportsAFallbackToThePassiveSlotAndDoesNotRetryIt(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}
 	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
 	reconcileKFM(t, r)
@@ -238,7 +238,7 @@ func TestOSImage_ReportsAFallbackToThePassiveSlotAndDoesNotRetryIt(t *testing.T)
 }
 
 func TestOSImage_IgnoresAFailureFromAnEarlierUpgrade(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	earlier := time.Now().Add(-24 * time.Hour)
 	node.set(func(n *fleet.Node) {
 		n.UpgradeState = fleet.UpgradeStateFailed
@@ -255,7 +255,7 @@ func TestOSImage_IgnoresAFailureFromAnEarlierUpgrade(t *testing.T) {
 }
 
 func TestOSImage_ReportsAnUpgradeTheNodeRefused(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{
 		GetNodeFunc: node.get,
 		GetCommandsFunc: func(context.Context, string) ([]fleet.Command, error) {
@@ -274,7 +274,7 @@ func TestOSImage_ReportsAnUpgradeTheNodeRefused(t *testing.T) {
 }
 
 func TestOSImage_LeavesANodeAloneWithoutAnImage(t *testing.T) {
-	node := newReportedNode(testImageV1, fleet.BootStateActive)
+	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}
 	r, c := newReconciler(t, fc, provisionedFixture(nil))
 
