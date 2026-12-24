@@ -115,7 +115,10 @@ AuroraBoot, then sets `status.initialization.provisioned = true` once
 `spec.controlPlaneEndpoint.host` is set. Until then its `Ready` condition
 reason is `AuroraBootConnectionNotReady` or `WaitingForControlPlaneEndpoint`.
 It owns no external infrastructure of its own, since nodes are claimed and
-released per machine, so its own delete path only removes its finalizer.
+released per machine. On delete it keeps its finalizer while any
+`KairosFleetMachine` labelled with its Cluster's name
+(`cluster.x-k8s.io/cluster-name`) is left, so those machines can still reach
+AuroraBoot to release their nodes, and removes it once none remains.
 
 ## providerID
 
@@ -173,10 +176,12 @@ decommissioning). This provider never sends it: v0.1 always releases. A
 a call to the AuroraBoot server, not a command to the node, so it needs no
 node permission.
 
-The release is best effort. The `KairosFleetCluster` removes its own finalizer
-as soon as it is deleted, so it and its admin-token Secret can already be gone
-while machines are still terminating, and then no release is possible from any
-later reconcile either. Deletion proceeds in that case rather than stranding
+The release is best effort. The `KairosFleetCluster` waits for the machines
+of its Cluster before it goes away, but nothing holds back its admin-token
+Secret, and a machine without the `cluster.x-k8s.io/cluster-name` label does
+not hold back the `KairosFleetCluster`. Either can already be gone while a
+machine is still terminating, and then no release is possible from any later
+reconcile either. Deletion proceeds in that case rather than stranding
 the Machine, and the Cluster behind it, in `Terminating`. A read error that is
 not a NotFound is different: it can clear on the next attempt, so the
 reconcile fails and retries instead of removing the finalizer and leaving the
