@@ -19,6 +19,7 @@ package extension
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -361,5 +362,105 @@ func TestHandlersMatchTheirHooks(t *testing.T) {
 		if err := srv.AddExtensionHandler(eh); err != nil {
 			t.Fatalf("%s: %v", eh.Name, err)
 		}
+	}
+}
+
+func TestCanUpdateMachineSet_DeclinesAVersionChangeWithTheSameImage(t *testing.T) {
+	for name, desImage := range map[string]map[string]any{
+		"same image":                  image(imageV1, sourceV1),
+		"same version with a v added": image("1.0.0", sourceV1),
+		"same version, other source":  image(imageV1, "oci:registry.example/kairos@sha256:"+strings.Repeat("a", 64)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := &runtimehooksv1.CanUpdateMachineSetRequest{
+				Current: runtimehooksv1.CanUpdateMachineSetRequestObjects{
+					MachineSet:                    machineSet(k8sV1),
+					InfrastructureMachineTemplate: raw(t, infraAPI, infraMachineTemplateKind, "md-v1", templateSpec(map[string]any{"group": "workers", "osImage": image(imageV1, sourceV1)})),
+					BootstrapConfigTemplate:       raw(t, bootAPI, bootstrapConfigTemplateKind, "md-v1", templateSpec(map[string]any{"role": "worker", "kubernetesVersion": k8sV1})),
+				},
+				Desired: runtimehooksv1.CanUpdateMachineSetRequestObjects{
+					MachineSet:                    machineSet(k8sV2),
+					InfrastructureMachineTemplate: raw(t, infraAPI, infraMachineTemplateKind, "md-v2", templateSpec(map[string]any{"group": "workers", "osImage": desImage})),
+					BootstrapConfigTemplate:       raw(t, bootAPI, bootstrapConfigTemplateKind, "md-v2", templateSpec(map[string]any{"role": "worker", "kubernetesVersion": k8sV2})),
+				},
+			}
+			resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+			(&Handlers{}).CanUpdateMachineSet(context.Background(), req, resp)
+
+			if resp.Status != runtimehooksv1.ResponseStatusSuccess || resp.MachineSetPatch.IsDefined() ||
+				resp.InfrastructureMachineTemplatePatch.IsDefined() || resp.BootstrapConfigTemplatePatch.IsDefined() {
+				t.Fatalf("a Kubernetes version change with no new image was claimed: %+v", resp)
+			}
+		})
+	}
+}
+
+func TestCanUpdateMachine_DeclinesAVersionChangeWithTheSameImage(t *testing.T) {
+	m := func(v string) clusterv1.Machine {
+		return clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: ns}, Spec: clusterv1.MachineSpec{Version: v}}
+	}
+	req := &runtimehooksv1.CanUpdateMachineRequest{
+		Current: runtimehooksv1.CanUpdateMachineRequestObjects{
+			Machine:               m(k8sV1),
+			InfrastructureMachine: raw(t, infraAPI, infraMachineKind, "kfm", map[string]any{"group": "workers", "osImage": image(imageV1, sourceV1)}),
+			BootstrapConfig:       raw(t, bootAPI, bootstrapConfigKind, "kc", map[string]any{"kubernetesVersion": k8sV1}),
+		},
+		Desired: runtimehooksv1.CanUpdateMachineRequestObjects{
+			Machine:               m(k8sV2),
+			InfrastructureMachine: raw(t, infraAPI, infraMachineKind, "kfm", map[string]any{"group": "workers", "osImage": image(imageV1, sourceV1)}),
+			BootstrapConfig:       raw(t, bootAPI, bootstrapConfigKind, "kc", map[string]any{"kubernetesVersion": k8sV2}),
+		},
+	}
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	(&Handlers{}).CanUpdateMachine(context.Background(), req, resp)
+
+	if resp.MachinePatch.IsDefined() || resp.InfrastructureMachinePatch.IsDefined() || resp.BootstrapConfigPatch.IsDefined() {
+		t.Fatalf("a Kubernetes version change with no new image was claimed: %+v", resp)
+	}
+}
+
+func TestCanUpdate_DeclinesKubeadmWorkers(t *testing.T) {
+	t.Run("MachineSet", func(t *testing.T) {
+		req := &runtimehooksv1.CanUpdateMachineSetRequest{
+			Current: runtimehooksv1.CanUpdateMachineSetRequestObjects{
+				MachineSet:                    machineSet(k8sV1),
+				InfrastructureMachineTemplate: raw(t, infraAPI, infraMachineTemplateKind, "md-v1", templateSpec(map[string]any{"group": "workers", "osImage": image(imageV1, sourceV1)})),
+				BootstrapConfigTemplate:       raw(t, bootAPI, bootstrapConfigTemplateKind, "md-v1", templateSpec(map[string]any{"role": "worker", "distribution": "kubeadm"})),
+			},
+			Desired: runtimehooksv1.CanUpdateMachineSetRequestObjects{
+				MachineSet:                    machineSet(k8sV2),
+				InfrastructureMachineTemplate: raw(t, infraAPI, infraMachineTemplateKind, "md-v2", templateSpec(map[string]any{"group": "workers", "osImage": image(imageV2, sourceV2)})),
+				BootstrapConfigTemplate:       raw(t, bootAPI, bootstrapConfigTemplateKind, "md-v2", templateSpec(map[string]any{"role": "worker", "distribution": "kubeadm"})),
+			},
+		}
+		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+		(&Handlers{}).CanUpdateMachineSet(context.Background(), req, resp)
+		if resp.MachineSetPatch.IsDefined() || resp.InfrastructureMachineTemplatePatch.IsDefined() || resp.BootstrapConfigTemplatePatch.IsDefined() {
+			t.Fatalf("an image change for kubeadm workers was claimed: %+v", resp)
+		}
+	})
+	t.Run("Machine", func(t *testing.T) {
+		req := &runtimehooksv1.CanUpdateMachineRequest{
+			Current: runtimehooksv1.CanUpdateMachineRequestObjects{
+				InfrastructureMachine: raw(t, infraAPI, infraMachineKind, "kfm", map[string]any{"group": "workers", "osImage": image(imageV1, sourceV1)}),
+				BootstrapConfig:       raw(t, bootAPI, bootstrapConfigKind, "kc", map[string]any{"distribution": "kubeadm"}),
+			},
+			Desired: runtimehooksv1.CanUpdateMachineRequestObjects{
+				InfrastructureMachine: raw(t, infraAPI, infraMachineKind, "kfm", map[string]any{"group": "workers", "osImage": image(imageV2, sourceV2)}),
+				BootstrapConfig:       raw(t, bootAPI, bootstrapConfigKind, "kc", map[string]any{"distribution": "kubeadm"}),
+			},
+		}
+		resp := &runtimehooksv1.CanUpdateMachineResponse{}
+		(&Handlers{}).CanUpdateMachine(context.Background(), req, resp)
+		if resp.MachinePatch.IsDefined() || resp.InfrastructureMachinePatch.IsDefined() || resp.BootstrapConfigPatch.IsDefined() {
+			t.Fatalf("an image change for a kubeadm worker was claimed: %+v", resp)
+		}
+	})
+}
+
+func TestUpdateMachine_FailsWhenAuroraBootDoesNotReportTheOS(t *testing.T) {
+	resp := updateFixture{cond: osImageCond(metav1.ConditionFalse, infrav1.OSImageNotReportedReason, 2)}.run(t)
+	if resp.Status != runtimehooksv1.ResponseStatusFailure {
+		t.Fatalf("got %+v, want a failure: the node will never be upgraded", resp)
 	}
 }

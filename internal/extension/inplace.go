@@ -53,6 +53,11 @@ const (
 	bootstrapConfigKind         = "KairosConfig"
 	bootstrapConfigTemplateKind = "KairosConfigTemplate"
 
+	// kubeadmDistribution is the KairosConfig distribution whose Kubernetes
+	// version does not come from the image alone: a kubeadm worker needs
+	// "kubeadm upgrade node" as well, which an image upgrade does not run.
+	kubeadmDistribution = "kubeadm"
+
 	// updateRetrySeconds is how often Cluster API asks again while a node installs
 	// its image and reboots, which takes minutes.
 	updateRetrySeconds = 15
@@ -148,10 +153,43 @@ func (p jsonPatch) patch() (runtimehooksv1.Patch, error) {
 	return runtimehooksv1.Patch{PatchType: runtimehooksv1.JSONPatchType, Patch: b}, nil
 }
 
+// newImage returns why a change cannot be carried out as an image upgrade, or ""
+// when it can: the desired osImage names another version than the current one. A
+// Kubernetes version moves only with a new image, so a version change with the
+// same image is declined and Cluster API replaces the machines. So is an image
+// change for kubeadm workers, whose kubelet an image upgrade would swap without
+// "kubeadm upgrade node".
+func newImage(curImage, desImage any, curBoot, desBoot *object, distribution ...string) string {
+	des, _ := desImage.(map[string]any)
+	if des == nil {
+		return "the desired machine names no osImage"
+	}
+	cur, _ := curImage.(map[string]any)
+	desVersion, _ := des["version"].(string)
+	curVersion, _ := cur["version"].(string)
+	if cur != nil && normalizeImageVersion(curVersion) == normalizeImageVersion(desVersion) {
+		return "osImage.version does not change, and the Kubernetes version moves only with a new image"
+	}
+	for _, boot := range []*object{curBoot, desBoot} {
+		isKairos := boot.is(bootstrapAPIGroup, bootstrapConfigKind) || boot.is(bootstrapAPIGroup, bootstrapConfigTemplateKind)
+		if d, _ := boot.field(distribution...).(string); isKairos && d == kubeadmDistribution {
+			return "kubeadm workers need kubeadm upgrade node, which an image upgrade does not run"
+		}
+	}
+	return ""
+}
+
+// normalizeImageVersion matches the controller's comparison: "4.1.2" and "v4.1.2"
+// are the same version.
+func normalizeImageVersion(v string) string {
+	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+}
+
 // CanUpdateMachineSet covers a MachineSet's Kubernetes version, its
 // KairosFleetMachineTemplate's osImage, and its KairosConfigTemplate's
-// kubernetesVersion, when the desired template names an image. Any other change
-// is left for Cluster API to roll out by replacing machines.
+// kubernetesVersion, when the desired template names an image with a new version.
+// Any other change, a version change with the same image, and any change for
+// kubeadm workers are left for Cluster API to roll out by replacing machines.
 func (h *Handlers) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse) {
 	resp.SetStatus(runtimehooksv1.ResponseStatusSuccess)
 	log := logf.FromContext(ctx).WithValues("MachineSet", req.Desired.MachineSet.Name)
@@ -169,8 +207,19 @@ func (h *Handlers) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.
 	if !curInfra.is(infrav1.GroupVersion.Group, infraMachineTemplateKind) || !desInfra.is(infrav1.GroupVersion.Group, infraMachineTemplateKind) {
 		return
 	}
-	if desInfra.field("template", "spec", "osImage") == nil {
-		log.Info("Not updating in place: the desired template names no osImage")
+	curBoot, err := decode(req.Current.BootstrapConfigTemplate)
+	if err != nil {
+		fail(resp, "reading the current bootstrap config template: %v", err)
+		return
+	}
+	desBoot, err := decode(req.Desired.BootstrapConfigTemplate)
+	if err != nil {
+		fail(resp, "reading the desired bootstrap config template: %v", err)
+		return
+	}
+	if why := newImage(curInfra.field("template", "spec", "osImage"), desInfra.field("template", "spec", "osImage"),
+		curBoot, desBoot, "template", "spec", "distribution"); why != "" {
+		log.Info("Not updating in place: " + why)
 		return
 	}
 
@@ -183,16 +232,6 @@ func (h *Handlers) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.
 	}
 
 	var boot jsonPatch
-	curBoot, err := decode(req.Current.BootstrapConfigTemplate)
-	if err != nil {
-		fail(resp, "reading the current bootstrap config template: %v", err)
-		return
-	}
-	desBoot, err := decode(req.Desired.BootstrapConfigTemplate)
-	if err != nil {
-		fail(resp, "reading the desired bootstrap config template: %v", err)
-		return
-	}
 	if curBoot.is(bootstrapAPIGroup, bootstrapConfigTemplateKind) && desBoot.is(bootstrapAPIGroup, bootstrapConfigTemplateKind) {
 		boot.set(curBoot, desBoot, "template", "spec", "kubernetesVersion")
 	}
@@ -229,8 +268,18 @@ func (h *Handlers) CanUpdateMachine(ctx context.Context, req *runtimehooksv1.Can
 	if !curInfra.is(infrav1.GroupVersion.Group, infraMachineKind) || !desInfra.is(infrav1.GroupVersion.Group, infraMachineKind) {
 		return
 	}
-	if desInfra.field("osImage") == nil {
-		log.Info("Not updating in place: the desired machine names no osImage")
+	curBoot, err := decode(req.Current.BootstrapConfig)
+	if err != nil {
+		fail(resp, "reading the current bootstrap config: %v", err)
+		return
+	}
+	desBoot, err := decode(req.Desired.BootstrapConfig)
+	if err != nil {
+		fail(resp, "reading the desired bootstrap config: %v", err)
+		return
+	}
+	if why := newImage(curInfra.field("osImage"), desInfra.field("osImage"), curBoot, desBoot, "distribution"); why != "" {
+		log.Info("Not updating in place: " + why)
 		return
 	}
 
@@ -243,16 +292,6 @@ func (h *Handlers) CanUpdateMachine(ctx context.Context, req *runtimehooksv1.Can
 	}
 
 	var boot jsonPatch
-	curBoot, err := decode(req.Current.BootstrapConfig)
-	if err != nil {
-		fail(resp, "reading the current bootstrap config: %v", err)
-		return
-	}
-	desBoot, err := decode(req.Desired.BootstrapConfig)
-	if err != nil {
-		fail(resp, "reading the desired bootstrap config: %v", err)
-		return
-	}
 	if curBoot.is(bootstrapAPIGroup, bootstrapConfigKind) && desBoot.is(bootstrapAPIGroup, bootstrapConfigKind) {
 		boot.set(curBoot, desBoot, "kubernetesVersion")
 	}
@@ -306,7 +345,7 @@ func (h *Handlers) UpdateMachine(ctx context.Context, req *runtimehooksv1.Update
 	case cond == nil || cond.ObservedGeneration < kfm.Generation:
 		inProgress(resp, "Waiting for the node's upgrade to %s to start", want.Version)
 		return
-	case cond.Reason == infrav1.OSImageUpgradeFailedReason:
+	case cond.Reason == infrav1.OSImageUpgradeFailedReason, cond.Reason == infrav1.OSImageNotReportedReason:
 		fail(resp, "%s", cond.Message)
 		return
 	case cond.Status != "True":
