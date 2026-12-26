@@ -859,6 +859,33 @@ func TestOSImage_WaitsForClusterAPIToStartAnInPlaceUpdate(t *testing.T) {
 	}
 }
 
+func TestOSImage_KeepsASkipRemediationSetAgainAfterTheController(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+	reconcileKFM(t, r)
+
+	// An operator sets skip-remediation themselves while the upgrade runs.
+	m := getMachine(t, c, "m")
+	if m.Annotations[skipRemediationOwnerAnnotation] == "" {
+		t.Fatalf("the controller did not mark the skip-remediation it set: %v", m.Annotations)
+	}
+	m.Annotations[clusterv1.MachineSkipRemediationAnnotation] = ""
+	if err := c.Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+
+	node.set(func(n *fleet.Node) { n.OSRelease[fleet.OSReleaseVersion] = testImageV2 })
+	reconcileKFM(t, r)
+	m = getMachine(t, c, "m")
+	if _, ok := m.Annotations[clusterv1.MachineSkipRemediationAnnotation]; !ok {
+		t.Fatal("removed a skip-remediation the operator set after the controller did")
+	}
+	if _, ok := m.Annotations[skipRemediationOwnerAnnotation]; ok {
+		t.Fatal("the controller's marker left after the upgrade ended")
+	}
+}
+
 func TestOSImage_ReleasesRemediationAtTheDeadline(t *testing.T) {
 	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{GetNodeFunc: node.get}

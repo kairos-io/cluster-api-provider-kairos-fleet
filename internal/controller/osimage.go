@@ -42,6 +42,12 @@ const (
 	// cluster.x-k8s.io/skip-remediation this controller set for an in-place upgrade,
 	// so it removes only an annotation it added and leaves one a control plane set.
 	skipRemediationOwnerAnnotation = "kairos-fleet.infrastructure.cluster.x-k8s.io/skip-remediation"
+
+	// skipRemediationValue is the value this controller gives the
+	// skip-remediation annotation it sets. Cluster API only looks at the key, so
+	// the value says who set it: a skip-remediation someone set again after the
+	// controller did no longer has this value, and is left in place.
+	skipRemediationValue = "kairos-fleet-os-upgrade"
 )
 
 const (
@@ -515,7 +521,7 @@ func coreVersion(v semver.Version) semver.Version {
 }
 
 // holdRemediation sets cluster.x-k8s.io/skip-remediation on the Machine for the
-// node's upgrade, unless it is already there.
+// node's upgrade, unless it is already there, in which case someone else owns it.
 func (r *KairosFleetMachineReconciler) holdRemediation(ctx context.Context, machine *clusterv1.Machine) error {
 	if machine == nil {
 		return nil
@@ -525,7 +531,7 @@ func (r *KairosFleetMachineReconciler) holdRemediation(ctx context.Context, mach
 	}
 	orig := machine.DeepCopy()
 	annotations.AddAnnotations(machine, map[string]string{
-		clusterv1.MachineSkipRemediationAnnotation: "",
+		clusterv1.MachineSkipRemediationAnnotation: skipRemediationValue,
 		skipRemediationOwnerAnnotation:             "true",
 	})
 	if err := r.Patch(ctx, machine, client.MergeFrom(orig)); err != nil {
@@ -534,13 +540,17 @@ func (r *KairosFleetMachineReconciler) holdRemediation(ctx context.Context, mach
 	return nil
 }
 
-// releaseSkipRemediation removes the skip-remediation annotation holdRemediation set.
+// releaseSkipRemediation removes the skip-remediation annotation holdRemediation
+// set. A skip-remediation whose value is no longer the controller's was set again
+// by someone else after the controller set it; it stays, and only the marker goes.
 func (r *KairosFleetMachineReconciler) releaseSkipRemediation(ctx context.Context, machine *clusterv1.Machine) error {
 	if machine == nil || machine.Annotations[skipRemediationOwnerAnnotation] == "" {
 		return nil
 	}
 	orig := machine.DeepCopy()
-	delete(machine.Annotations, clusterv1.MachineSkipRemediationAnnotation)
+	if v, ok := machine.Annotations[clusterv1.MachineSkipRemediationAnnotation]; ok && v == skipRemediationValue {
+		delete(machine.Annotations, clusterv1.MachineSkipRemediationAnnotation)
+	}
 	delete(machine.Annotations, skipRemediationOwnerAnnotation)
 	if err := r.Patch(ctx, machine, client.MergeFrom(orig)); err != nil {
 		return fmt.Errorf("removing %s from Machine %s: %w", clusterv1.MachineSkipRemediationAnnotation, machine.Name, err)
