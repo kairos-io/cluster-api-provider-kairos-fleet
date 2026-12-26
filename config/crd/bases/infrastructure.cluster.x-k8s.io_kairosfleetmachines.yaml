@@ -70,6 +70,31 @@ spec:
                   is a failure.
                 minLength: 1
                 type: string
+              osImage:
+                description: |-
+                  osImage is the Kairos image the claimed node runs. When the node reports another
+                  version, the controller upgrades it through AuroraBoot: before applying the
+                  bootstrap cloud-config to a newly claimed node, and in place when osImage changes
+                  on a provisioned machine, which reboots the node. Unset leaves the node on the
+                  image it was installed with.
+                properties:
+                  source:
+                    description: |-
+                      source names the image in the Kairos agent's upgrade source format, such as
+                      "oci:quay.io/example/kairos-k0s:v1.2.3".
+                    minLength: 1
+                    type: string
+                  version:
+                    description: |-
+                      version is the KAIROS_VERSION the image reports in its os-release, the version it
+                      was built with. A node reports its version but not the image it runs, so the
+                      controller compares versions: each image must carry its own.
+                    minLength: 1
+                    type: string
+                required:
+                - source
+                - version
+                type: object
               providerID:
                 description: |-
                   providerID is the identifier for the claimed AuroraBoot node, in the form
@@ -115,6 +140,11 @@ spec:
                   type: object
                 type: array
                 x-kubernetes-list-type: atomic
+              bootState:
+                description: |-
+                  bootState is the boot slot the claimed node last reported: active, passive or
+                  recovery.
+                type: string
               conditions:
                 description: conditions represents the observations of a KairosFleetMachine's
                   current state.
@@ -200,6 +230,10 @@ spec:
                       controller. Once true it stays true; the Ready condition reports the current state.
                     type: boolean
                 type: object
+              osVersion:
+                description: osVersion is the KAIROS_VERSION the claimed node last
+                  reported.
+                type: string
             type: object
         type: object
     served: true

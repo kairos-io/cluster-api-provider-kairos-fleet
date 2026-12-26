@@ -41,11 +41,37 @@ const (
 	CommandApplyCloudConfig = "apply-cloud-config"
 	CommandReboot           = "reboot"
 	CommandReset            = "reset"
+	CommandUpgrade          = "upgrade"
 
 	// ApplyCloudConfigArg is the command argument key the agent reads the
 	// cloud-config from (kairos-agent internal/phonehome/handlers.go).
 	ApplyCloudConfigArg = "config"
+
+	// UpgradeSourceArg is the upgrade command's argument naming the image to
+	// install, in kairos-agent's source format, such as "oci:registry/image:tag".
+	UpgradeSourceArg = "source"
 )
+
+// Boot states a node reports in its heartbeat: the slot it booted from. A node
+// that falls back from a failed upgrade reports BootStatePassive.
+const (
+	BootStateActive   = "active"
+	BootStatePassive  = "passive"
+	BootStateRecovery = "recovery"
+)
+
+// Upgrade states AuroraBoot keeps for a node's last upgrade command. It moves to
+// done once the node heartbeats from its active slot after the upgrade's reboot,
+// and to failed when the command fails or the node comes back on another slot.
+const (
+	UpgradeStatePending = "pending"
+	UpgradeStateDone    = "done"
+	UpgradeStateFailed  = "failed"
+)
+
+// OSReleaseVersion is the os-release key holding the Kairos image's version, the
+// version the image was built with. A node reports it in Node.OSRelease.
+const OSReleaseVersion = "KAIROS_VERSION"
 
 // Command execution phases reported by AuroraBoot.
 const (
@@ -78,9 +104,9 @@ type NodeAddress struct {
 	Address string
 }
 
-// Node is the subset of an AuroraBoot managed node the provider needs. AuroraBoot's
-// node representation does not (yet) expose a boot state; the provider derives
-// readiness from Phase.
+// Node is the subset of an AuroraBoot managed node the provider needs. The provider
+// derives readiness from Phase, and an OS image's progress from BootState,
+// OSRelease and UpgradeState.
 type Node struct {
 	ID            string
 	MachineID     string
@@ -94,6 +120,15 @@ type Node struct {
 	// or one older than the field, sends none, so a caller must still be able to
 	// fall back to Hostname.
 	Addresses []NodeAddress
+	// BootState is the boot slot the node last reported: active, passive or recovery.
+	BootState string
+	// OSRelease is the node's os-release, with the Kairos release keys.
+	OSRelease map[string]string
+	// UpgradeState is the state of the node's last upgrade command: pending, done,
+	// failed, or empty when it has had none.
+	UpgradeState       string
+	UpgradeRequestedAt *time.Time
+	LastUpgrade        *time.Time
 }
 
 // Command is a queued node command and its execution state. CreatedAt orders a
@@ -135,6 +170,11 @@ type Client interface {
 	// Reboot queues a reboot command so the node processes a previously applied
 	// cloud-config (which is staged under /oem and only applied on boot).
 	Reboot(ctx context.Context, nodeID string) (*Command, error)
+
+	// Upgrade queues an upgrade command that installs the image named by source on
+	// the node's active slot and reboots it. The previous image stays on the
+	// passive slot, which the node boots from if the new image fails to.
+	Upgrade(ctx context.Context, nodeID, source string) (*Command, error)
 
 	// GetCommands returns the commands queued/executed for a node, newest state
 	// included, so the controller can observe an apply-cloud-config reaching

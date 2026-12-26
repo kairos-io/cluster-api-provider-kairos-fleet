@@ -157,41 +157,14 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	// 2. Claim a node from the group (idempotent on claimKey).
 	nodeID := fleetMachine.Annotations[infrav1.NodeIDAnnotation]
 	if nodeID == "" {
-		// AuroraBoot's claim endpoint keys on the group's ID, but spec.group is the
-		// human-friendly group name; resolve it first.
-		groupID, err := fc.ResolveGroupID(ctx, fleetMachine.Spec.Group)
-		if err != nil {
-			if fleet.IsNotFound(err) {
-				log.Info("AuroraBoot group not found, waiting", "group", fleetMachine.Spec.Group)
-				r.notReady(fleetMachine, "GroupNotFound", fmt.Sprintf("spec.group %q does not match any AuroraBoot group", fleetMachine.Spec.Group))
-				return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
-			}
-			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err))
-		}
-
-		node, err := fc.Claim(ctx, groupID, claimKey)
-		if err != nil {
-			if fleet.IsNoCapacity(err) {
-				log.Info("No capacity in group, waiting", "group", fleetMachine.Spec.Group)
-				r.notReady(fleetMachine, "WaitingForCapacity", fmt.Sprintf("Waiting for an available node in group %q", fleetMachine.Spec.Group))
-				return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
-			}
-			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err))
-		}
-		annotations.AddAnnotations(fleetMachine, map[string]string{
-			infrav1.NodeIDAnnotation: node.ID,
-			claimKeyAnnotation:       claimKey,
-		})
-		log.Info("Claimed AuroraBoot node", "nodeID", node.ID, "group", fleetMachine.Spec.Group)
-		r.notReady(fleetMachine, "NodeClaimed", "Claimed an AuroraBoot node; applying bootstrap configuration")
-		// Return without an explicit requeue: the deferred patch persists the node-id
-		// annotation, and the watch on KairosFleetMachine re-triggers reconcile to
-		// apply the config.
-		return ctrl.Result{}, nil
+		return r.claimNode(ctx, fc, fleetMachine, claimKey)
 	}
 
 	// 3. Apply the bootstrap cloud-config (once) — passed through unmodified.
 	if fleetMachine.Annotations[cloudConfigAppliedAnnotation] != cloudConfigAppliedValue {
+		if ready, res, err := r.upgradeBeforeJoin(ctx, fc, fleetMachine, nodeID); err != nil || !ready {
+			return res, err
+		}
 		if wait := retryWait(fleetMachine, time.Now()); wait > 0 {
 			log.Info("Waiting before queuing a fresh apply-cloud-config after a failed one", "nodeID", nodeID, "retryIn", wait.Round(time.Second))
 			return ctrl.Result{RequeueAfter: wait}, nil
@@ -271,6 +244,10 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		return ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
+	if done, res, err := r.upgradeInPlace(ctx, fc, fleetMachine, node); err != nil || !done {
+		return res, err
+	}
+
 	if !r.rejoinedAfterReboot(fleetMachine, node) {
 		// The reboot is a phonehome command in its own right, gated by the node's
 		// own allowed_commands policy, so a node that accepted apply-cloud-config
@@ -307,6 +284,9 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	fleetMachine.Spec.ProviderID = ptr.To(providerID)
 	fleetMachine.Status.Addresses = addressesFromNode(node)
 	fleetMachine.Status.Initialization.Provisioned = ptr.To(true)
+	if _, _, err := r.reconcileOSImage(ctx, fc, fleetMachine, node); err != nil {
+		return ctrl.Result{}, err
+	}
 	meta.SetStatusCondition(&fleetMachine.Status.Conditions, metav1.Condition{
 		Type:               clusterv1.ReadyCondition,
 		Status:             metav1.ConditionTrue,
@@ -316,6 +296,80 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	})
 	log.Info("KairosFleetMachine provisioned", "nodeID", node.ID, "providerID", providerID)
 	return ctrl.Result{}, nil
+}
+
+// claimNode claims a node of spec.group for the machine, idempotently on claimKey, and records
+// it. It waits while the group is missing or has no node free.
+func (r *KairosFleetMachineReconciler) claimNode(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, claimKey string) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	// AuroraBoot's claim endpoint keys on the group's ID, but spec.group is the
+	// human-friendly group name; resolve it first.
+	groupID, err := fc.ResolveGroupID(ctx, fleetMachine.Spec.Group)
+	if err != nil {
+		if fleet.IsNotFound(err) {
+			log.Info("AuroraBoot group not found, waiting", "group", fleetMachine.Spec.Group)
+			r.notReady(fleetMachine, "GroupNotFound", fmt.Sprintf("spec.group %q does not match any AuroraBoot group", fleetMachine.Spec.Group))
+			return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
+		}
+		return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err))
+	}
+
+	node, err := fc.Claim(ctx, groupID, claimKey)
+	if err != nil {
+		if fleet.IsNoCapacity(err) {
+			log.Info("No capacity in group, waiting", "group", fleetMachine.Spec.Group)
+			r.notReady(fleetMachine, "WaitingForCapacity", fmt.Sprintf("Waiting for an available node in group %q", fleetMachine.Spec.Group))
+			return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
+		}
+		return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err))
+	}
+	annotations.AddAnnotations(fleetMachine, map[string]string{
+		infrav1.NodeIDAnnotation: node.ID,
+		claimKeyAnnotation:       claimKey,
+	})
+	log.Info("Claimed AuroraBoot node", "nodeID", node.ID, "group", fleetMachine.Spec.Group)
+	r.notReady(fleetMachine, "NodeClaimed", "Claimed an AuroraBoot node; applying bootstrap configuration")
+	// Return without an explicit requeue: the deferred patch persists the node-id
+	// annotation, and the watch on KairosFleetMachine re-triggers reconcile to
+	// apply the config.
+	return ctrl.Result{}, nil
+}
+
+// upgradeBeforeJoin upgrades a claimed node that runs another image than spec.osImage before
+// its bootstrap cloud-config is applied, so it joins the cluster on the image its machine names
+// and is not rebooted into another one once it has joined. It reports whether the node is ready
+// for its cloud-config.
+func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, nodeID string) (bool, ctrl.Result, error) {
+	if fleetMachine.Spec.OSImage == nil {
+		return true, ctrl.Result{}, nil
+	}
+	node, err := fc.GetNode(ctx, nodeID)
+	if err != nil {
+		if fleet.IsNotFound(err) {
+			r.fail(fleetMachine, "NodeMissing", fmt.Sprintf("Claimed AuroraBoot node %s no longer exists", nodeID))
+			return false, ctrl.Result{}, nil
+		}
+		return false, ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
+	}
+	done, res, err := r.reconcileOSImage(ctx, fc, fleetMachine, node)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if !done {
+		cond := meta.FindStatusCondition(fleetMachine.Status.Conditions, infrav1.OSImageUpToDateCondition)
+		r.notReady(fleetMachine, cond.Reason, cond.Message)
+	}
+	return done, res, nil
+}
+
+// upgradeInPlace upgrades a provisioned machine whose spec.osImage changed, and reports whether
+// it is on its image. While the node installs the image and reboots, Ready keeps its value: the
+// machine is still provisioned, and OSImageUpToDate says what is happening.
+func (r *KairosFleetMachineReconciler) upgradeInPlace(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, node *fleet.Node) (bool, ctrl.Result, error) {
+	if !ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
+		return true, ctrl.Result{}, nil
+	}
+	return r.reconcileOSImage(ctx, fc, fleetMachine, node)
 }
 
 // reconcileDelete releases the claimed node and removes the finalizer. It returns

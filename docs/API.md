@@ -42,14 +42,29 @@ AuroraBoot node.
 | --- | --- | --- | --- |
 | `group` | string | Yes | AuroraBoot group to claim a node from. Accepts either the group's name or its ID; the controller resolves it to the ID before claiming. Must already exist and hold unclaimed, enrolled nodes; a name that does not (yet) resolve is a transient `GroupNotFound` wait, not a terminal failure. Only read while no node is claimed; changing it afterwards does not move the machine. |
 | `providerID` | string | No, set by the controller | `kairos-fleet://<node-id>` once a node is claimed and confirmed rejoined. Do not set it yourself: the controller writes it, and the CRD does not enforce immutability or reject a user-supplied value. |
+| `osImage.source` | string | With `osImage` | The Kairos image for the node to run, in the agent's upgrade source format, such as `oci:quay.io/example/kairos-k0s:v1.2.3`. |
+| `osImage.version` | string | With `osImage` | The `KAIROS_VERSION` that image reports in its os-release. A node reports its version, not the image it runs, so the controller compares versions, and every image needs its own. |
+
+With `osImage` set, a node that reports another version, or boots from another slot than `active`, is
+upgraded with AuroraBoot's `upgrade` command:
+- a newly claimed node, before its bootstrap cloud-config is applied, so it joins on that image;
+- a provisioned machine, when `osImage` changes. The node installs the image and reboots. `Ready`
+  keeps its value meanwhile, and `OSImageUpToDate` reports progress.
+
+The upgrade is sent once per `osImage.version`. A node that fails it, or comes back from its passive
+slot, is not rebooted again until the version changes. The node must allow `upgrade` in its
+`phonehome.allowed_commands`, and reach the image's registry, with `upgrade.registry-auth` or
+`upgrade.allow-insecure-registries` in its cloud-config where the registry needs them.
 
 ### status
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `initialization.provisioned` | bool | The Cluster API v1beta2 InfraMachine readiness signal. True once the node is claimed, its cloud-config applied, and it has rejoined `Online`. |
+| `osVersion` | string | The `KAIROS_VERSION` the node last reported. |
+| `bootState` | string | The boot slot the node last reported: `active`, `passive` or `recovery`. |
 | `addresses` | `[]clusterv1.MachineAddress` | The node's hostname, followed by the addresses the node reported to AuroraBoot, in the order it reported them (see [ARCHITECTURE.md](ARCHITECTURE.md)). An agent that reports no addresses leaves only the hostname. |
-| `conditions` | `[]metav1.Condition` | Includes a `Ready` condition; see [QUICKSTART.md](QUICKSTART.md) for the reason values it cycles through. |
+| `conditions` | `[]metav1.Condition` | Includes a `Ready` condition; see [QUICKSTART.md](QUICKSTART.md) for the reason values it cycles through. With `spec.osImage` set, also `OSImageUpToDate`: `True` (`UpToDate`) once the node reports `osImage.version` from its active slot, `False` with `Upgrading` while an upgrade is in progress, or `UpgradeFailed` when the node refused or failed it or came back from its passive slot. |
 | `failureReason` / `failureMessage` | string | Set only on a terminal, unrecoverable failure: a claimed node that disappears from AuroraBoot entirely. A failed or expired `apply-cloud-config` or `reboot` command is not terminal; it sets a `CloudConfigFailed` or `RebootFailed` `Ready` condition and is retried automatically (see [QUICKSTART.md](QUICKSTART.md)). |
 
 ### Annotations the controller manages
@@ -64,6 +79,9 @@ These are set by the controller, not the user:
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/cloud-config-command-id` | The ID of the apply-cloud-config command the controller queued. Its outcome is read back from this exact command, not the first apply-cloud-config found for the node: AuroraBoot never prunes a node's command history, so an earlier failed attempt would otherwise shadow every later success. Cleared alongside `cloud-config-applied` on a `Failed` or `Expired` outcome. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/reboot-requested-at` | RFC 3339 timestamp of the reboot the controller requested to apply the staged config; used to detect rejoin. Cleared, with `reboot-command-id`, if that reboot reports `Failed` or `Expired`, so a fresh one is issued. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/reboot-command-id` | The ID of the reboot command the controller queued, so its outcome is read back from that exact command and an earlier failed reboot of the same node cannot shadow it. Same reasoning as `cloud-config-command-id`. |
+| `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-version` | The `osImage.version` the controller last sent an upgrade for. An upgrade is sent once per version. |
+| `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-command-id` | The ID of that upgrade command, so its outcome is read from it. |
+| `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-requested-at` | RFC 3339 timestamp of that upgrade. AuroraBoot keeps the state of a node's last upgrade only, so a failed state counts only for an upgrade requested at or after it. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/retry-not-before` | RFC 3339 timestamp before which the controller will not queue a fresh `apply-cloud-config` or `reboot` after the node reported the previous one `Failed` or `Expired`. It paces those retries to about once a minute. It has to be recorded on the object, because clearing the command markers to allow the retry triggers an immediate reconcile. Removed when the fresh command is queued. |
 
 ## KairosFleetClusterTemplate

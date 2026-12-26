@@ -295,3 +295,49 @@ func TestGetNode_NoAddressesIsNotAnError(t *testing.T) {
 		t.Errorf("addresses = %+v, want nil", node.Addresses)
 	}
 }
+
+func TestUpgrade_SendsTheSource(t *testing.T) {
+	var gotPath string
+	var gotBody createCommandDTO
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c2","command":"upgrade","phase":"Pending"}`))
+	}))
+	defer srv.Close()
+
+	cmd, err := New(srv.URL, "tok").Upgrade(context.Background(), "n1", "oci:registry.example/kairos:v2")
+	if err != nil {
+		t.Fatalf("Upgrade: %v", err)
+	}
+	if gotPath != "/api/v1/nodes/n1/commands" {
+		t.Errorf("path = %q", gotPath)
+	}
+	if gotBody.Command != CommandUpgrade || gotBody.Args[UpgradeSourceArg] != "oci:registry.example/kairos:v2" {
+		t.Errorf("body = %+v", gotBody)
+	}
+	if cmd.ID != "c2" {
+		t.Errorf("cmd = %+v", cmd)
+	}
+}
+
+func TestGetNode_ParsesBootAndUpgradeState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"n1","phase":"Online","bootState":"passive",` +
+			`"osRelease":{"KAIROS_VERSION":"v2.0.0"},"upgradeState":"failed",` +
+			`"upgradeRequestedAt":"2026-12-17T10:00:00Z","lastUpgrade":"2026-12-16T10:00:00Z"}`))
+	}))
+	defer srv.Close()
+
+	node, err := New(srv.URL, "tok").GetNode(context.Background(), "n1")
+	if err != nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	if node.BootState != BootStatePassive || node.OSRelease[OSReleaseVersion] != "v2.0.0" ||
+		node.UpgradeState != UpgradeStateFailed || node.UpgradeRequestedAt == nil || node.LastUpgrade == nil {
+		t.Errorf("node = %+v", node)
+	}
+}
