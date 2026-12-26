@@ -49,7 +49,14 @@ With `osImage` set, a node that reports another version, or boots from another s
 upgraded with AuroraBoot's `upgrade` command:
 - a newly claimed node, before its bootstrap cloud-config is applied, so it joins on that image;
 - a provisioned machine, when `osImage` changes. The node installs the image and reboots. `Ready`
-  keeps its value meanwhile, and `OSImageUpToDate` reports progress.
+  keeps its value meanwhile, and `OSImageUpToDate` reports progress. The Machine carries
+  `cluster.x-k8s.io/skip-remediation` until the node runs the image or the upgrade fails, so a
+  health check doesn't replace it while it reboots.
+
+A worker's upgrade waits until every control-plane Machine of its cluster has a version at least
+the worker Machine's, so a worker never runs a newer Kubernetes than its control plane.
+A MachineDeployment's workers move to a new image in place through the runtime extension in
+[IN-PLACE-UPDATES.md](IN-PLACE-UPDATES.md).
 
 The upgrade is sent once per `osImage.version`. A node that fails it, or comes back from its passive
 slot, is not rebooted again until the version changes. The node must allow `upgrade` in its
@@ -64,7 +71,7 @@ slot, is not rebooted again until the version changes. The node must allow `upgr
 | `osVersion` | string | The `KAIROS_VERSION` the node last reported. |
 | `bootState` | string | The boot slot the node last reported: `active`, `passive` or `recovery`. |
 | `addresses` | `[]clusterv1.MachineAddress` | The node's hostname, followed by the addresses the node reported to AuroraBoot, in the order it reported them (see [ARCHITECTURE.md](ARCHITECTURE.md)). An agent that reports no addresses leaves only the hostname. |
-| `conditions` | `[]metav1.Condition` | Includes a `Ready` condition; see [QUICKSTART.md](QUICKSTART.md) for the reason values it cycles through. With `spec.osImage` set, also `OSImageUpToDate`: `True` (`UpToDate`) once the node reports `osImage.version` from its active slot, `False` with `Upgrading` while an upgrade is in progress, or `UpgradeFailed` when the node refused or failed it or came back from its passive slot. |
+| `conditions` | `[]metav1.Condition` | Includes a `Ready` condition; see [QUICKSTART.md](QUICKSTART.md) for the reason values it cycles through. With `spec.osImage` set, also `OSImageUpToDate`: `True` (`UpToDate`) once the node reports `osImage.version` from its active slot, `False` with `Upgrading` while an upgrade is in progress, `WaitingForControlPlane` while a worker waits for its control plane, or `UpgradeFailed` when the node refused or failed it or came back from its passive slot. |
 | `failureReason` / `failureMessage` | string | Set only on a terminal, unrecoverable failure: a claimed node that disappears from AuroraBoot entirely. A failed or expired `apply-cloud-config` or `reboot` command is not terminal; it sets a `CloudConfigFailed` or `RebootFailed` `Ready` condition and is retried automatically (see [QUICKSTART.md](QUICKSTART.md)). |
 
 ### Annotations the controller manages
@@ -82,6 +89,7 @@ These are set by the controller, not the user:
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-version` | The `osImage.version` the controller last sent an upgrade for. An upgrade is sent once per version. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-command-id` | The ID of that upgrade command, so its outcome is read from it. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-requested-at` | RFC 3339 timestamp of that upgrade. AuroraBoot keeps the state of a node's last upgrade only, so a failed state counts only for an upgrade requested at or after it. |
+| `kairos-fleet.infrastructure.cluster.x-k8s.io/skip-remediation` | On the Machine: the controller set its `cluster.x-k8s.io/skip-remediation` for an upgrade, and removes both when the upgrade ends. A `skip-remediation` the controller didn't set is left alone. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/retry-not-before` | RFC 3339 timestamp before which the controller will not queue a fresh `apply-cloud-config` or `reboot` after the node reported the previous one `Failed` or `Expired`. It paces those retries to about once a minute. It has to be recorded on the object, because clearing the command markers to allow the retry triggers an immediate reconcile. Removed when the fresh command is queued. |
 
 ## KairosFleetClusterTemplate

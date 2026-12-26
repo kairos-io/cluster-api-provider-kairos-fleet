@@ -1,0 +1,23 @@
+# Cluster API reads the CA from this Secret when an ExtensionConfig carries
+# runtime.cluster.x-k8s.io/inject-ca-from-secret: <namespace>/<prefix>runtime-extension-cert.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned-issuer
+  namespace: system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: runtime-extension-cert
+  namespace: system
+spec:
+  dnsNames:
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: selfsigned-issuer
+  secretName: runtime-extension-cert

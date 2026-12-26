@@ -1,0 +1,5 @@
+# The Cluster API runtime extension that updates fleet machines in place. Cluster API
+# calls it only for namespaces an ExtensionConfig selects; see docs/in-place-updates.md.
+resources:
+- service.yaml
+- certificate.yaml

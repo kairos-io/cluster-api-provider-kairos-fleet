@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	runtimev1 "sigs.k8s.io/cluster-api/api/runtime/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1 "github.com/kairos-io/cluster-api-provider-kairos-fleet/api/v1alpha1"
@@ -288,5 +289,144 @@ func TestOSImage_LeavesANodeAloneWithoutAnImage(t *testing.T) {
 	}
 	if kfm.Status.OSVersion != testImageV1 {
 		t.Fatalf("status.osVersion = %q, want %q", kfm.Status.OSVersion, testImageV1)
+	}
+}
+
+const (
+	testK8sV1 = "v1.36.2+k0s.0"
+	testK8sV2 = "v1.37.1+k0s.0"
+)
+
+func getMachine(t *testing.T, c client.Client, name string) *clusterv1.Machine {
+	t.Helper()
+	m := &clusterv1.Machine{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: name}, m); err != nil {
+		t.Fatalf("get Machine %s: %v", name, err)
+	}
+	return m
+}
+
+// withMachine edits the fixture's Machine.
+func withMachine(objs []client.Object, edit func(m *clusterv1.Machine)) []client.Object {
+	for _, o := range objs {
+		if m, ok := o.(*clusterv1.Machine); ok && m.Name == "m" {
+			edit(m)
+		}
+	}
+	return objs
+}
+
+func controlPlaneMachine(name, version string) *clusterv1.Machine {
+	return &clusterv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: name, Labels: map[string]string{
+			clusterv1.ClusterNameLabel: "cl", clusterv1.MachineControlPlaneLabel: "",
+		}},
+		Spec: clusterv1.MachineSpec{ClusterName: "cl", Version: version},
+	}
+}
+
+func TestOSImage_HoldsRemediationWhileAProvisionedNodeUpgrades(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 1 {
+		t.Fatalf("expected one upgrade, got %+v", fc.Upgrades)
+	}
+	if _, ok := getMachine(t, c, "m").Annotations[clusterv1.MachineSkipRemediationAnnotation]; !ok {
+		t.Fatal("the Machine can be remediated while its node reboots into the new image")
+	}
+
+	node.set(func(n *fleet.Node) { n.OSRelease[fleet.OSReleaseVersion] = testImageV2 })
+	reconcileKFM(t, r)
+	if _, ok := getMachine(t, c, "m").Annotations[clusterv1.MachineSkipRemediationAnnotation]; ok {
+		t.Fatal("skip-remediation left on the Machine after its node runs the new image")
+	}
+}
+
+func TestOSImage_ReleasesRemediationWhenTheUpgradeFails(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+	reconcileKFM(t, r)
+
+	now := time.Now()
+	node.set(func(n *fleet.Node) {
+		n.BootState = fleet.BootStatePassive
+		n.UpgradeState = fleet.UpgradeStateFailed
+		n.UpgradeRequestedAt = &now
+	})
+	reconcileKFM(t, r)
+	if _, ok := getMachine(t, c, "m").Annotations[clusterv1.MachineSkipRemediationAnnotation]; ok {
+		t.Fatal("skip-remediation left on the Machine after its upgrade failed")
+	}
+}
+
+func TestOSImage_KeepsASkipRemediationItDidNotSet(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	objs := withMachine(provisionedFixture(osImage(testImageV2, testSourceV2)), func(m *clusterv1.Machine) {
+		m.Annotations = map[string]string{clusterv1.MachineSkipRemediationAnnotation: ""}
+	})
+	r, c := newReconciler(t, fc, objs)
+
+	reconcileKFM(t, r)
+	node.set(func(n *fleet.Node) { n.OSRelease[fleet.OSReleaseVersion] = testImageV2 })
+	reconcileKFM(t, r)
+	if _, ok := getMachine(t, c, "m").Annotations[clusterv1.MachineSkipRemediationAnnotation]; !ok {
+		t.Fatal("removed a skip-remediation the control plane set")
+	}
+}
+
+func TestOSImage_AWorkerWaitsForItsControlPlane(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	objs := withMachine(provisionedFixture(osImage(testImageV2, testSourceV2)), func(m *clusterv1.Machine) {
+		m.Spec.Version = testK8sV2
+	})
+	objs = append(objs, controlPlaneMachine("cp-0", testK8sV2), controlPlaneMachine("cp-1", testK8sV1))
+	r, c := newReconciler(t, fc, objs)
+
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 0 {
+		t.Fatalf("worker upgraded ahead of its control plane: %+v", fc.Upgrades)
+	}
+	if cond := osImageCondition(t, getKFM(t, c)); cond == nil || cond.Reason != infrav1.OSImageWaitingForControlPlaneReason {
+		t.Fatalf("OSImageUpToDate = %+v, want reason %s", cond, infrav1.OSImageWaitingForControlPlaneReason)
+	}
+
+	cp := getMachine(t, c, "cp-1")
+	cp.Spec.Version = testK8sV2
+	if err := c.Update(context.Background(), cp); err != nil {
+		t.Fatal(err)
+	}
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 1 {
+		t.Fatalf("expected the upgrade once the control plane runs %s, got %+v", testK8sV2, fc.Upgrades)
+	}
+}
+
+func TestOSImage_WaitsForClusterAPIToStartAnInPlaceUpdate(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	objs := withFleetMachine(provisionedFixture(osImage(testImageV2, testSourceV2)), func(kfm *infrav1.KairosFleetMachine) {
+		kfm.Annotations[clusterv1.UpdateInProgressAnnotation] = ""
+	})
+	r, c := newReconciler(t, fc, objs)
+
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 0 {
+		t.Fatalf("upgrade sent before Cluster API marked the update pending: %+v", fc.Upgrades)
+	}
+
+	m := getMachine(t, c, "m")
+	m.Annotations = map[string]string{runtimev1.PendingHooksAnnotation: "UpdateMachine"}
+	if err := c.Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 1 {
+		t.Fatalf("expected the upgrade once UpdateMachine is pending, got %+v", fc.Upgrades)
 	}
 }
