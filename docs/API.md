@@ -62,7 +62,7 @@ upgraded with AuroraBoot's `upgrade` command:
 A worker's upgrade waits until every control-plane Machine of its cluster has a version at least
 the worker Machine's, so a worker never runs a newer Kubernetes than its control plane.
 A MachineDeployment's workers move to a new image in place through the runtime extension in
-[IN-PLACE-UPDATES.md](IN-PLACE-UPDATES.md).
+[IN-PLACE-UPDATES.md](IN-PLACE-UPDATES.md). It does not update kubeadm workers in place.
 
 How failures are handled:
 - A command the node refuses, or one that fails or expires before the node runs it, is sent again
@@ -125,7 +125,7 @@ These are set by the controller, not the user:
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-previous-requested-at` | The upgrade time AuroraBoot reported for the node just before the controller sent its upgrade, so the outcome of an earlier upgrade is never taken for this one. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-failed` | Set when that version failed for good. Removed when `osImage.version` changes. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/upgrade-retry-not-before` | RFC 3339 timestamp before which a refused upgrade is not sent again. |
-| `kairos-fleet.infrastructure.cluster.x-k8s.io/skip-remediation` | On the Machine: the controller set its `cluster.x-k8s.io/skip-remediation` for an upgrade, and removes both when the upgrade is no longer running. A `skip-remediation` the controller didn't set is left alone. |
+| `kairos-fleet.infrastructure.cluster.x-k8s.io/skip-remediation` | On the Machine: the controller set its `cluster.x-k8s.io/skip-remediation` (with the value `kairos-fleet-os-upgrade`) for an upgrade, and removes both when the upgrade is no longer running. A `skip-remediation` the controller didn't set, or one whose value someone changed, is left alone. |
 | `kairos-fleet.infrastructure.cluster.x-k8s.io/retry-not-before` | RFC 3339 timestamp before which the controller will not queue a fresh `apply-cloud-config` or `reboot` after the node reported the previous one `Failed` or `Expired`. It paces those retries to about once a minute. It has to be recorded on the object, because clearing the command markers to allow the retry triggers an immediate reconcile. Removed when the fresh command is queued. |
 
 ## KairosFleetClusterTemplate
