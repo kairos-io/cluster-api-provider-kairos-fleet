@@ -31,6 +31,7 @@ type FakeClient struct {
 	GetNodeFunc          func(ctx context.Context, nodeID string) (*Node, error)
 	ApplyCloudConfigFunc func(ctx context.Context, nodeID, cloudConfig string) (*Command, error)
 	RebootFunc           func(ctx context.Context, nodeID string) (*Command, error)
+	UpgradeFunc          func(ctx context.Context, nodeID, source string) (*Command, error)
 	GetCommandsFunc      func(ctx context.Context, nodeID string) ([]Command, error)
 	ReleaseFunc          func(ctx context.Context, nodeID, claimKey string) (bool, error)
 	ResolveGroupIDFunc   func(ctx context.Context, ref string) (string, error)
@@ -38,8 +39,12 @@ type FakeClient struct {
 	Claims   []ClaimCall
 	Applies  []ApplyCall
 	Reboots  []string
+	Upgrades []UpgradeCall
 	Releases []ReleaseCall
 }
+
+// UpgradeCall records an Upgrade invocation.
+type UpgradeCall struct{ NodeID, Source string }
 
 // ClaimCall records a Claim invocation.
 type ClaimCall struct{ GroupID, ClaimKey string }
@@ -103,6 +108,16 @@ func (f *FakeClient) Reboot(ctx context.Context, nodeID string) (*Command, error
 		return f.RebootFunc(ctx, nodeID)
 	}
 	return &Command{ID: "fake-reboot", Command: CommandReboot, Phase: CommandPhasePending}, nil
+}
+
+func (f *FakeClient) Upgrade(ctx context.Context, nodeID, source string) (*Command, error) {
+	f.mu.Lock()
+	f.Upgrades = append(f.Upgrades, UpgradeCall{NodeID: nodeID, Source: source})
+	f.mu.Unlock()
+	if f.UpgradeFunc != nil {
+		return f.UpgradeFunc(ctx, nodeID, source)
+	}
+	return &Command{ID: "fake-upgrade", Command: CommandUpgrade, Phase: CommandPhasePending}, nil
 }
 
 func (f *FakeClient) GetCommands(ctx context.Context, nodeID string) ([]Command, error) {

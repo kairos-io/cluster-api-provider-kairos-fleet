@@ -157,41 +157,14 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	// 2. Claim a node from the group (idempotent on claimKey).
 	nodeID := fleetMachine.Annotations[infrav1.NodeIDAnnotation]
 	if nodeID == "" {
-		// AuroraBoot's claim endpoint keys on the group's ID, but spec.group is the
-		// human-friendly group name; resolve it first.
-		groupID, err := fc.ResolveGroupID(ctx, fleetMachine.Spec.Group)
-		if err != nil {
-			if fleet.IsNotFound(err) {
-				log.Info("AuroraBoot group not found, waiting", "group", fleetMachine.Spec.Group)
-				r.notReady(fleetMachine, "GroupNotFound", fmt.Sprintf("spec.group %q does not match any AuroraBoot group", fleetMachine.Spec.Group))
-				return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
-			}
-			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err))
-		}
-
-		node, err := fc.Claim(ctx, groupID, claimKey)
-		if err != nil {
-			if fleet.IsNoCapacity(err) {
-				log.Info("No capacity in group, waiting", "group", fleetMachine.Spec.Group)
-				r.notReady(fleetMachine, "WaitingForCapacity", fmt.Sprintf("Waiting for an available node in group %q", fleetMachine.Spec.Group))
-				return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
-			}
-			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err))
-		}
-		annotations.AddAnnotations(fleetMachine, map[string]string{
-			infrav1.NodeIDAnnotation: node.ID,
-			claimKeyAnnotation:       claimKey,
-		})
-		log.Info("Claimed AuroraBoot node", "nodeID", node.ID, "group", fleetMachine.Spec.Group)
-		r.notReady(fleetMachine, "NodeClaimed", "Claimed an AuroraBoot node; applying bootstrap configuration")
-		// Return without an explicit requeue: the deferred patch persists the node-id
-		// annotation, and the watch on KairosFleetMachine re-triggers reconcile to
-		// apply the config.
-		return ctrl.Result{}, nil
+		return r.claimNode(ctx, fc, fleetMachine, claimKey)
 	}
 
 	// 3. Apply the bootstrap cloud-config (once) — passed through unmodified.
 	if fleetMachine.Annotations[cloudConfigAppliedAnnotation] != cloudConfigAppliedValue {
+		if ready, res, err := r.upgradeBeforeJoin(ctx, fc, fleetMachine, machine, nodeID); err != nil || !ready {
+			return res, err
+		}
 		if wait := retryWait(fleetMachine, time.Now()); wait > 0 {
 			log.Info("Waiting before queuing a fresh apply-cloud-config after a failed one", "nodeID", nodeID, "retryIn", wait.Round(time.Second))
 			return ctrl.Result{RequeueAfter: wait}, nil
@@ -271,6 +244,18 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		return ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
+	// While an upgrade runs on a provisioned node, the node installs its image and
+	// reboots: Ready keeps its value and OSImageUpToDate reports progress. Only a
+	// running upgrade holds this: once it is done, has failed or has passed its
+	// deadline, the checks below report the node's real state again.
+	image, err := r.reconcileOSImage(ctx, fc, fleetMachine, machine, node)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if image.inFlight && ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
+		return image.result, nil
+	}
+
 	if !r.rejoinedAfterReboot(fleetMachine, node) {
 		// The reboot is a phonehome command in its own right, gated by the node's
 		// own allowed_commands policy, so a node that accepted apply-cloud-config
@@ -315,7 +300,73 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		Message:            "Node is claimed, configured and Online",
 	})
 	log.Info("KairosFleetMachine provisioned", "nodeID", node.ID, "providerID", providerID)
+	// AuroraBoot is not watched, so an upgrade waiting for a retry, or one that
+	// failed, is looked at again on a timer.
+	return image.result, nil
+}
+
+// claimNode claims a node of spec.group for the machine, idempotently on claimKey, and records
+// it. It waits while the group is missing or has no node free.
+func (r *KairosFleetMachineReconciler) claimNode(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, claimKey string) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	// AuroraBoot's claim endpoint keys on the group's ID, but spec.group is the
+	// human-friendly group name; resolve it first.
+	groupID, err := fc.ResolveGroupID(ctx, fleetMachine.Spec.Group)
+	if err != nil {
+		if fleet.IsNotFound(err) {
+			log.Info("AuroraBoot group not found, waiting", "group", fleetMachine.Spec.Group)
+			r.notReady(fleetMachine, "GroupNotFound", fmt.Sprintf("spec.group %q does not match any AuroraBoot group", fleetMachine.Spec.Group))
+			return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
+		}
+		return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err))
+	}
+
+	node, err := fc.Claim(ctx, groupID, claimKey)
+	if err != nil {
+		if fleet.IsNoCapacity(err) {
+			log.Info("No capacity in group, waiting", "group", fleetMachine.Spec.Group)
+			r.notReady(fleetMachine, "WaitingForCapacity", fmt.Sprintf("Waiting for an available node in group %q", fleetMachine.Spec.Group))
+			return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
+		}
+		return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err))
+	}
+	annotations.AddAnnotations(fleetMachine, map[string]string{
+		infrav1.NodeIDAnnotation: node.ID,
+		claimKeyAnnotation:       claimKey,
+	})
+	log.Info("Claimed AuroraBoot node", "nodeID", node.ID, "group", fleetMachine.Spec.Group)
+	r.notReady(fleetMachine, "NodeClaimed", "Claimed an AuroraBoot node; applying bootstrap configuration")
+	// Return without an explicit requeue: the deferred patch persists the node-id
+	// annotation, and the watch on KairosFleetMachine re-triggers reconcile to
+	// apply the config.
 	return ctrl.Result{}, nil
+}
+
+// upgradeBeforeJoin upgrades a claimed node that runs another image than spec.osImage before
+// its bootstrap cloud-config is applied, so it joins the cluster on the image its machine names
+// and is not rebooted into another one once it has joined. It reports whether the node is ready
+// for its cloud-config.
+func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, machine *clusterv1.Machine, nodeID string) (bool, ctrl.Result, error) {
+	if fleetMachine.Spec.OSImage == nil {
+		return true, ctrl.Result{}, nil
+	}
+	node, err := fc.GetNode(ctx, nodeID)
+	if err != nil {
+		if fleet.IsNotFound(err) {
+			r.fail(fleetMachine, "NodeMissing", fmt.Sprintf("Claimed AuroraBoot node %s no longer exists", nodeID))
+			return false, ctrl.Result{}, nil
+		}
+		return false, ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
+	}
+	image, err := r.reconcileOSImage(ctx, fc, fleetMachine, machine, node)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if !image.ready {
+		cond := meta.FindStatusCondition(fleetMachine.Status.Conditions, infrav1.OSImageUpToDateCondition)
+		r.notReady(fleetMachine, cond.Reason, cond.Message)
+	}
+	return image.ready, image.result, nil
 }
 
 // reconcileDelete releases the claimed node and removes the finalizer. It returns
@@ -382,8 +433,14 @@ func (r *KairosFleetMachineReconciler) rebootFailed(ctx context.Context, fc flee
 // node reported the previous one failed. See retryNotBeforeAnnotation for why
 // this cannot be a RequeueAfter alone.
 func openRetryWindow(fleetMachine *infrav1.KairosFleetMachine, now time.Time, after time.Duration) {
+	openRetryWindowFor(fleetMachine, retryNotBeforeAnnotation, now, after)
+}
+
+// openRetryWindowFor is openRetryWindow for the retry window recorded in key, so
+// two kinds of command (the bootstrap commands, the upgrade) keep separate ones.
+func openRetryWindowFor(fleetMachine *infrav1.KairosFleetMachine, key string, now time.Time, after time.Duration) {
 	annotations.AddAnnotations(fleetMachine, map[string]string{
-		retryNotBeforeAnnotation: now.Add(after).UTC().Format(time.RFC3339),
+		key: now.Add(after).UTC().Format(time.RFC3339),
 	})
 }
 
@@ -391,7 +448,12 @@ func openRetryWindow(fleetMachine *infrav1.KairosFleetMachine, now time.Time, af
 // fresh command, or zero when no retry window is open. An unparseable value is
 // treated as expired rather than holding the machine forever.
 func retryWait(fleetMachine *infrav1.KairosFleetMachine, now time.Time) time.Duration {
-	v := fleetMachine.Annotations[retryNotBeforeAnnotation]
+	return retryWaitFor(fleetMachine, retryNotBeforeAnnotation, now)
+}
+
+// retryWaitFor is retryWait for the retry window recorded in key.
+func retryWaitFor(fleetMachine *infrav1.KairosFleetMachine, key string, now time.Time) time.Duration {
+	v := fleetMachine.Annotations[key]
 	if v == "" {
 		return 0
 	}
@@ -440,10 +502,27 @@ func (r *KairosFleetMachineReconciler) rejoinedAfterReboot(fleetMachine *infrav1
 // recently created command of that kind. Matching the first entry instead would
 // let one early failure shadow every later success, permanently.
 func (r *KairosFleetMachineReconciler) commandState(ctx context.Context, fc fleet.Client, nodeID, cmdID, name string) (completed, failed bool, failMsg string) {
+	latest := r.findCommand(ctx, fc, nodeID, cmdID, name)
+	if latest == nil {
+		return false, false, ""
+	}
+
+	switch latest.Phase {
+	case fleet.CommandPhaseCompleted:
+		return true, false, ""
+	case fleet.CommandPhaseFailed, fleet.CommandPhaseExpired:
+		return false, true, latest.Result
+	}
+	return false, false, ""
+}
+
+// findCommand returns the command commandState reads the outcome of, or nil when
+// there is none or the list could not be read. A transient list error counts as
+// "not found yet"; the caller requeues.
+func (r *KairosFleetMachineReconciler) findCommand(ctx context.Context, fc fleet.Client, nodeID, cmdID, name string) *fleet.Command {
 	cmds, err := fc.GetCommands(ctx, nodeID)
 	if err != nil {
-		// Treat a transient list error as "not yet completed"; the caller requeues.
-		return false, false, ""
+		return nil
 	}
 
 	var latest *fleet.Command
@@ -463,17 +542,7 @@ func (r *KairosFleetMachineReconciler) commandState(ctx context.Context, fc flee
 			latest = cmd
 		}
 	}
-	if latest == nil {
-		return false, false, ""
-	}
-
-	switch latest.Phase {
-	case fleet.CommandPhaseCompleted:
-		return true, false, ""
-	case fleet.CommandPhaseFailed, fleet.CommandPhaseExpired:
-		return false, true, latest.Result
-	}
-	return false, false, ""
+	return latest
 }
 
 // newerCommand reports whether a was created after b. A command AuroraBoot did not
