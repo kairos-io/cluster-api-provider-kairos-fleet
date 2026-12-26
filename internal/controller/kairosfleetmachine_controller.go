@@ -176,7 +176,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		cmd, err := fc.ApplyCloudConfig(ctx, nodeID, data)
 		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("applying cloud-config to node %s: %w", nodeID, err)
+			return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("applying cloud-config to node %s: %w", nodeID, err))
 		}
 		applied := map[string]string{cloudConfigAppliedAnnotation: cloudConfigAppliedValue}
 		if cmd != nil && cmd.ID != "" {
@@ -311,7 +311,7 @@ func (r *KairosFleetMachineReconciler) claimNode(ctx context.Context, fc fleet.C
 			r.notReady(fleetMachine, "GroupNotFound", fmt.Sprintf("spec.group %q does not match any AuroraBoot group", fleetMachine.Spec.Group))
 			return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
 		}
-		return ctrl.Result{}, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err)
+		return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("resolving group %q: %w", fleetMachine.Spec.Group, err))
 	}
 
 	node, err := fc.Claim(ctx, groupID, claimKey)
@@ -321,7 +321,7 @@ func (r *KairosFleetMachineReconciler) claimNode(ctx context.Context, fc fleet.C
 			r.notReady(fleetMachine, "WaitingForCapacity", fmt.Sprintf("Waiting for an available node in group %q", fleetMachine.Spec.Group))
 			return ctrl.Result{RequeueAfter: waitForCapacityRequeue}, nil
 		}
-		return ctrl.Result{}, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err)
+		return ctrl.Result{}, r.auroraBootFailed(fleetMachine, fmt.Errorf("claiming node from group %q: %w", fleetMachine.Spec.Group, err))
 	}
 	annotations.AddAnnotations(fleetMachine, map[string]string{
 		infrav1.NodeIDAnnotation: node.ID,
@@ -624,10 +624,10 @@ func connectionNotReadyReason(err error) string {
 // fleetClientForDelete resolves a fleet.Client for the release-on-delete path. It
 // reports every failure as an error, where fleetClientFor folds a missing
 // KairosFleetCluster and an unusable connection into "wait and retry". On delete
-// that distinction matters: the InfraCluster removes its own finalizer as soon as it
-// is deleted (it owns no external infrastructure), so it and its Secret can already
-// be gone while machines are still terminating, and waiting for them is waiting
-// forever.
+// that distinction matters: the InfraCluster keeps its finalizer only while machines
+// carrying its cluster-name label remain, and nothing holds back its admin-token
+// Secret, so either can already be gone while a machine is still terminating, and
+// waiting for them is waiting forever.
 func (r *KairosFleetMachineReconciler) fleetClientForDelete(ctx context.Context, cluster *clusterv1.Cluster) (fleet.Client, error) {
 	fleetCluster := &infrav1.KairosFleetCluster{}
 	key := types.NamespacedName{Namespace: cluster.Namespace, Name: cluster.Spec.InfrastructureRef.Name}
@@ -656,6 +656,13 @@ func (r *KairosFleetMachineReconciler) bootstrapData(ctx context.Context, machin
 		return "", fmt.Errorf("bootstrap data secret %s has no %q key", key, bootstrapDataSecretKey)
 	}
 	return string(data), nil
+}
+
+// auroraBootFailed reports a failed AuroraBoot request on the Ready condition and
+// returns err, so the reconcile still backs off.
+func (r *KairosFleetMachineReconciler) auroraBootFailed(fleetMachine *infrav1.KairosFleetMachine, err error) error {
+	r.notReady(fleetMachine, "AuroraBootRequestFailed", err.Error())
+	return err
 }
 
 func (r *KairosFleetMachineReconciler) notReady(fleetMachine *infrav1.KairosFleetMachine, reason, message string) {

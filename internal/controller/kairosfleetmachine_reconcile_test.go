@@ -556,9 +556,9 @@ func assertKFMGone(t *testing.T, c client.Client) {
 	}
 }
 
-// The KairosFleetCluster controller removes its own finalizer as soon as it is
-// deleted, so the InfraCluster can be gone while machines are still terminating.
-// Waiting for it would strand the Machine, and the whole Cluster delete behind it.
+// The InfraCluster can still be gone while a machine is terminating, for one
+// without the cluster-name label the KairosFleetCluster waits for. Waiting for it
+// would strand the Machine, and the whole Cluster delete behind it.
 func TestMachineReconcile_DeletesWhenInfraClusterIsGone(t *testing.T) {
 	fc := &fleet.FakeClient{}
 	r, c := newReconciler(t, fc, deletingFixture("fc"))
@@ -1193,5 +1193,64 @@ func TestMachineReconcile_NeverProvisionedMachineReportsFalseWhileWaiting(t *tes
 	ready := meta.FindStatusCondition(kfm.Status.Conditions, clusterv1.ReadyCondition)
 	if ready == nil || ready.Reason != "WaitingForNodeRejoin" {
 		t.Fatalf("expected WaitingForNodeRejoin, got %+v", ready)
+	}
+}
+
+// An AuroraBoot call that fails for any reason other than the waits handled above
+// (group not found, no capacity) is returned so the reconcile backs off, and the
+// Ready condition names the failed request instead of the reason an earlier pass
+// left behind.
+func TestMachineReconcile_AuroraBootErrorUpdatesReady(t *testing.T) {
+	apiErr := &fleet.APIError{StatusCode: http.StatusBadGateway, ErrorMsg: "upstream unavailable"}
+	cases := []struct {
+		name    string
+		fc      *fleet.FakeClient
+		claimed bool
+	}{
+		{
+			name: "resolve group",
+			fc: &fleet.FakeClient{
+				ResolveGroupIDFunc: func(_ context.Context, _ string) (string, error) { return "", apiErr },
+			},
+		},
+		{
+			name: "claim",
+			fc: &fleet.FakeClient{
+				ClaimFunc: func(_ context.Context, _, _ string) (*fleet.Node, error) { return nil, apiErr },
+			},
+		},
+		{
+			name: "apply cloud-config",
+			fc: &fleet.FakeClient{
+				ApplyCloudConfigFunc: func(_ context.Context, _, _ string) (*fleet.Command, error) { return nil, apiErr },
+			},
+			claimed: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := testFixture(true)
+			for _, o := range objs {
+				if kfm, ok := o.(*infrav1.KairosFleetMachine); ok {
+					if tc.claimed {
+						kfm.Annotations = map[string]string{infrav1.NodeIDAnnotation: testNodeID}
+					}
+					meta.SetStatusCondition(&kfm.Status.Conditions, metav1.Condition{
+						Type:    clusterv1.ReadyCondition,
+						Status:  metav1.ConditionFalse,
+						Reason:  "WaitingForBootstrapData",
+						Message: "Waiting for the bootstrap data secret to be available",
+					})
+				}
+			}
+			r, c := newReconciler(t, tc.fc, objs)
+
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: testNS, Name: "kfm"},
+			}); err == nil {
+				t.Fatal("expected the AuroraBoot error to be returned so the reconcile backs off")
+			}
+			assertNotReady(t, c, "AuroraBootRequestFailed", apiErr.Error())
+		})
 	}
 }
