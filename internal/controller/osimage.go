@@ -22,15 +22,36 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blang/semver/v4"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	runtimev1 "sigs.k8s.io/cluster-api/api/runtime/v1beta2"
 	"sigs.k8s.io/cluster-api/util/annotations"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	infrav1 "github.com/kairos-io/cluster-api-provider-kairos-fleet/api/v1alpha1"
 	"github.com/kairos-io/cluster-api-provider-kairos-fleet/internal/fleet"
+)
+
+const (
+	// skipRemediationOwnerAnnotation marks a Machine whose
+	// cluster.x-k8s.io/skip-remediation this controller set for an in-place upgrade,
+	// so it removes only an annotation it added and leaves one a control plane set.
+	skipRemediationOwnerAnnotation = "kairos-fleet.infrastructure.cluster.x-k8s.io/skip-remediation"
+
+	// skipRemediationValue is the value this controller gives the
+	// skip-remediation annotation it sets. Cluster API only looks at the key, so
+	// the value says who set it: a skip-remediation someone set again after the
+	// controller did no longer has this value, and is left in place.
+	skipRemediationValue = "kairos-fleet-os-upgrade"
+
+	// markerValue is the value of the marker annotations whose presence is what
+	// counts: upgradeFailedAnnotation and skipRemediationOwnerAnnotation.
+	markerValue = "true"
 )
 
 const (
@@ -137,8 +158,19 @@ const (
 )
 
 // reconcileOSImage brings the claimed node onto spec.osImage. It records what the
-// node reports in status and sets OSImageUpToDate.
+// node reports in status and sets OSImageUpToDate. Once no upgrade is running, it
+// removes the skip-remediation it set on the Machine for one, so the health check
+// judges the node again: after the upgrade succeeded, failed or passed its
+// deadline, or while a refused one waits to be sent again.
 func (r *KairosFleetMachineReconciler) reconcileOSImage(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, machine *clusterv1.Machine, node *fleet.Node) (osImageResult, error) {
+	res, err := r.reconcileOSImageState(ctx, fc, fleetMachine, machine, node)
+	if err != nil || res.inFlight {
+		return res, err
+	}
+	return res, r.releaseSkipRemediation(ctx, machine)
+}
+
+func (r *KairosFleetMachineReconciler) reconcileOSImageState(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, machine *clusterv1.Machine, node *fleet.Node) (osImageResult, error) {
 	log := logf.FromContext(ctx)
 
 	fleetMachine.Status.OSVersion = node.OSRelease[fleet.OSReleaseVersion]
@@ -186,7 +218,7 @@ func (r *KairosFleetMachineReconciler) reconcileOSImage(ctx context.Context, fc 
 			switch progress {
 			case upgradeFailedForGood:
 				log.Info("Node upgrade failed", "nodeID", node.ID, "version", want.Version, "reason", why)
-				annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: "true"})
+				annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: markerValue})
 				r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageUpgradeFailedReason,
 					fmt.Sprintf("The upgrade to %s failed: %s. The node runs %s from its %s slot. "+
 						"It is not sent again until spec.osImage.version changes", want.Version, why,
@@ -215,7 +247,7 @@ func (r *KairosFleetMachineReconciler) reconcileOSImage(ctx context.Context, fc 
 		// counts, so a node that keeps refusing ends in UpgradeFailed.
 		if startedAt, err := time.Parse(time.RFC3339, fleetMachine.Annotations[upgradeStartedAtAnnotation]); err == nil &&
 			now.After(startedAt.Add(upgradeTimeout)) {
-			annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: "true"})
+			annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: markerValue})
 			r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageUpgradeFailedReason,
 				fmt.Sprintf("The upgrade to %s did not run within %s: the node kept refusing it or AuroraBoot could not deliver it. "+
 					"It is not sent again until spec.osImage.version changes", want.Version, upgradeTimeout))
@@ -261,6 +293,25 @@ func (r *KairosFleetMachineReconciler) sendUpgrade(ctx context.Context, fc fleet
 		}
 	}
 
+	// Cluster API writes this machine before its Machine when it updates a
+	// MachineSet's machine in place, and marks UpdateMachine pending last. Until
+	// then the Machine still has its old version.
+	if _, ok := fleetMachine.Annotations[clusterv1.UpdateInProgressAnnotation]; ok && !updateMachinePending(machine) {
+		r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageUpgradingReason,
+			fmt.Sprintf("Waiting for Cluster API to start the in-place update to %s", want.Version))
+		return osImageResult{result: ctrl.Result{RequeueAfter: waitForUpgradeRequeue}}, nil
+	}
+	behind, err := r.controlPlaneBehind(ctx, machine)
+	if err != nil {
+		return osImageResult{}, err
+	}
+	if behind != "" {
+		r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageWaitingForControlPlaneReason,
+			fmt.Sprintf("Waiting for the control plane to run %s before upgrading the node to %s; %s",
+				machine.Spec.Version, want.Version, behind))
+		return osImageResult{result: ctrl.Result{RequeueAfter: waitForUpgradeRequeue}}, nil
+	}
+
 	// AuroraBoot keeps one upgrade state per node, and an upgrade sent while one is
 	// pending does not start a new state. With no upgrade on record, wait for one
 	// AuroraBoot reports pending: someone else's, or one this controller sent and
@@ -282,6 +333,13 @@ func (r *KairosFleetMachineReconciler) sendUpgrade(ctx context.Context, fc fleet
 		return osImageResult{result: ctrl.Result{RequeueAfter: wait}}, nil
 	}
 
+	// A provisioned node reboots into the new image. The health check would
+	// replace its Machine if the reboot outlasted its timeout.
+	if ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
+		if err := r.holdRemediation(ctx, machine); err != nil {
+			return osImageResult{}, err
+		}
+	}
 	cmd, err := fc.Upgrade(ctx, node.ID, want.Source)
 	if err != nil {
 		r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageUpgradingReason,
@@ -412,6 +470,96 @@ func sameVersion(a, b string) bool {
 
 func normalizeVersion(v string) string {
 	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+}
+
+// controlPlaneBehind returns why a worker Machine must wait before its node is
+// upgraded, or "" when it needn't: when the Machine is a control-plane machine or
+// has no version, or every control-plane Machine of its cluster has a version at
+// least its own. A control plane that updates in place sets a Machine's version
+// once the machine runs it, so this also waits for one still being updated.
+func (r *KairosFleetMachineReconciler) controlPlaneBehind(ctx context.Context, machine *clusterv1.Machine) (string, error) {
+	if machine == nil || machine.Spec.Version == "" {
+		return "", nil
+	}
+	if _, ok := machine.Labels[clusterv1.MachineControlPlaneLabel]; ok {
+		return "", nil
+	}
+	want, err := semver.ParseTolerant(machine.Spec.Version)
+	if err != nil {
+		return "", nil
+	}
+	cps := &clusterv1.MachineList{}
+	if err := r.List(ctx, cps, client.InNamespace(machine.Namespace), client.MatchingLabels{
+		clusterv1.ClusterNameLabel: machine.Spec.ClusterName,
+	}, client.HasLabels{clusterv1.MachineControlPlaneLabel}); err != nil {
+		return "", fmt.Errorf("listing the control-plane machines of cluster %s: %w", machine.Spec.ClusterName, err)
+	}
+	for i := range cps.Items {
+		cp := &cps.Items[i]
+		v, err := semver.ParseTolerant(cp.Spec.Version)
+		if err != nil {
+			continue
+		}
+		if coreVersion(v).LT(coreVersion(want)) {
+			return fmt.Sprintf("control-plane machine %s has %s", cp.Name, cp.Spec.Version), nil
+		}
+	}
+	return "", nil
+}
+
+func updateMachinePending(machine *clusterv1.Machine) bool {
+	if machine == nil {
+		return false
+	}
+	for _, h := range strings.Split(machine.Annotations[runtimev1.PendingHooksAnnotation], ",") {
+		if strings.TrimSpace(h) == "UpdateMachine" {
+			return true
+		}
+	}
+	return false
+}
+
+// coreVersion drops pre-release and build parts: k0s versions carry "+k0s.0".
+func coreVersion(v semver.Version) semver.Version {
+	return semver.Version{Major: v.Major, Minor: v.Minor, Patch: v.Patch}
+}
+
+// holdRemediation sets cluster.x-k8s.io/skip-remediation on the Machine for the
+// node's upgrade, unless it is already there, in which case someone else owns it.
+func (r *KairosFleetMachineReconciler) holdRemediation(ctx context.Context, machine *clusterv1.Machine) error {
+	if machine == nil {
+		return nil
+	}
+	if _, ok := machine.Annotations[clusterv1.MachineSkipRemediationAnnotation]; ok {
+		return nil
+	}
+	orig := machine.DeepCopy()
+	annotations.AddAnnotations(machine, map[string]string{
+		clusterv1.MachineSkipRemediationAnnotation: skipRemediationValue,
+		skipRemediationOwnerAnnotation:             markerValue,
+	})
+	if err := r.Patch(ctx, machine, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("setting %s on Machine %s: %w", clusterv1.MachineSkipRemediationAnnotation, machine.Name, err)
+	}
+	return nil
+}
+
+// releaseSkipRemediation removes the skip-remediation annotation holdRemediation
+// set. A skip-remediation whose value is no longer the controller's was set again
+// by someone else after the controller set it; it stays, and only the marker goes.
+func (r *KairosFleetMachineReconciler) releaseSkipRemediation(ctx context.Context, machine *clusterv1.Machine) error {
+	if machine == nil || machine.Annotations[skipRemediationOwnerAnnotation] == "" {
+		return nil
+	}
+	orig := machine.DeepCopy()
+	if v, ok := machine.Annotations[clusterv1.MachineSkipRemediationAnnotation]; ok && v == skipRemediationValue {
+		delete(machine.Annotations, clusterv1.MachineSkipRemediationAnnotation)
+	}
+	delete(machine.Annotations, skipRemediationOwnerAnnotation)
+	if err := r.Patch(ctx, machine, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("removing %s from Machine %s: %w", clusterv1.MachineSkipRemediationAnnotation, machine.Name, err)
+	}
+	return nil
 }
 
 func (r *KairosFleetMachineReconciler) setOSImageCondition(fleetMachine *infrav1.KairosFleetMachine, status metav1.ConditionStatus, reason, message string) {

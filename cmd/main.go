@@ -30,6 +30,9 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
+	runtimecatalog "sigs.k8s.io/cluster-api/exp/runtime/catalog"
+	runtimeserver "sigs.k8s.io/cluster-api/exp/runtime/server"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -40,6 +43,7 @@ import (
 
 	infrastructurev1alpha1 "github.com/kairos-io/cluster-api-provider-kairos-fleet/api/v1alpha1"
 	"github.com/kairos-io/cluster-api-provider-kairos-fleet/internal/controller"
+	"github.com/kairos-io/cluster-api-provider-kairos-fleet/internal/extension"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -72,6 +76,8 @@ func main() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
+	var runtimeExtensionPort int
+	var runtimeExtensionCertDir string
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -85,6 +91,10 @@ func main() {
 			"Enabling this will ensure there is only one active controller manager.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
+	flag.IntVar(&runtimeExtensionPort, "runtime-extension-port", 0,
+		"The port the Cluster API runtime extension for in-place updates serves on. 0 turns it off.")
+	flag.StringVar(&runtimeExtensionCertDir, "runtime-extension-cert-dir", "/tmp/k8s-runtime-extension/serving-certs",
+		"The directory holding the runtime extension's tls.crt and tls.key.")
 	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
 	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
@@ -231,6 +241,13 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
+	if runtimeExtensionPort > 0 {
+		if err := addRuntimeExtension(mgr, runtimeExtensionPort, runtimeExtensionCertDir, tlsOpts); err != nil {
+			setupLog.Error(err, "unable to set up the runtime extension")
+			os.Exit(1)
+		}
+	}
+
 	if metricsCertWatcher != nil {
 		setupLog.Info("Adding metrics certificate watcher to manager")
 		if err := mgr.Add(metricsCertWatcher); err != nil {
@@ -261,4 +278,28 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// addRuntimeExtension serves the in-place update hooks. Cluster API calls them only
+// for namespaces an ExtensionConfig naming this server selects.
+func addRuntimeExtension(mgr ctrl.Manager, port int, certDir string, tlsOpts []func(*tls.Config)) error {
+	catalog := runtimecatalog.New()
+	if err := runtimehooksv1.AddToCatalog(catalog); err != nil {
+		return err
+	}
+	srv, err := runtimeserver.New(runtimeserver.Options{
+		Port:    port,
+		CertDir: certDir,
+		Catalog: catalog,
+		TLSOpts: tlsOpts,
+	})
+	if err != nil {
+		return err
+	}
+	for _, eh := range (&extension.Handlers{Client: mgr.GetClient()}).ExtensionHandlers() {
+		if err := srv.AddExtensionHandler(eh); err != nil {
+			return err
+		}
+	}
+	return mgr.Add(srv)
 }
