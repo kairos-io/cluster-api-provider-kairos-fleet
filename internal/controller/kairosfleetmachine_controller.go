@@ -162,7 +162,7 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 
 	// 3. Apply the bootstrap cloud-config (once) — passed through unmodified.
 	if fleetMachine.Annotations[cloudConfigAppliedAnnotation] != cloudConfigAppliedValue {
-		if ready, res, err := r.upgradeBeforeJoin(ctx, fc, fleetMachine, nodeID); err != nil || !ready {
+		if ready, res, err := r.upgradeBeforeJoin(ctx, fc, fleetMachine, machine, nodeID); err != nil || !ready {
 			return res, err
 		}
 		if wait := retryWait(fleetMachine, time.Now()); wait > 0 {
@@ -244,8 +244,16 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		}
 		return ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
-	if done, res, err := r.upgradeInPlace(ctx, fc, fleetMachine, node); err != nil || !done {
-		return res, err
+	// While an upgrade runs on a provisioned node, the node installs its image and
+	// reboots: Ready keeps its value and OSImageUpToDate reports progress. Only a
+	// running upgrade holds this: once it is done, has failed or has passed its
+	// deadline, the checks below report the node's real state again.
+	image, err := r.reconcileOSImage(ctx, fc, fleetMachine, machine, node)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if image.inFlight && ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
+		return image.result, nil
 	}
 
 	if !r.rejoinedAfterReboot(fleetMachine, node) {
@@ -284,9 +292,6 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 	fleetMachine.Spec.ProviderID = ptr.To(providerID)
 	fleetMachine.Status.Addresses = addressesFromNode(node)
 	fleetMachine.Status.Initialization.Provisioned = ptr.To(true)
-	if _, _, err := r.reconcileOSImage(ctx, fc, fleetMachine, node); err != nil {
-		return ctrl.Result{}, err
-	}
 	meta.SetStatusCondition(&fleetMachine.Status.Conditions, metav1.Condition{
 		Type:               clusterv1.ReadyCondition,
 		Status:             metav1.ConditionTrue,
@@ -295,7 +300,9 @@ func (r *KairosFleetMachineReconciler) reconcileNormal(ctx context.Context, flee
 		Message:            "Node is claimed, configured and Online",
 	})
 	log.Info("KairosFleetMachine provisioned", "nodeID", node.ID, "providerID", providerID)
-	return ctrl.Result{}, nil
+	// AuroraBoot is not watched, so an upgrade waiting for a retry, or one that
+	// failed, is looked at again on a timer.
+	return image.result, nil
 }
 
 // claimNode claims a node of spec.group for the machine, idempotently on claimKey, and records
@@ -339,7 +346,7 @@ func (r *KairosFleetMachineReconciler) claimNode(ctx context.Context, fc fleet.C
 // its bootstrap cloud-config is applied, so it joins the cluster on the image its machine names
 // and is not rebooted into another one once it has joined. It reports whether the node is ready
 // for its cloud-config.
-func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, nodeID string) (bool, ctrl.Result, error) {
+func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, machine *clusterv1.Machine, nodeID string) (bool, ctrl.Result, error) {
 	if fleetMachine.Spec.OSImage == nil {
 		return true, ctrl.Result{}, nil
 	}
@@ -351,25 +358,15 @@ func (r *KairosFleetMachineReconciler) upgradeBeforeJoin(ctx context.Context, fc
 		}
 		return false, ctrl.Result{}, fmt.Errorf("getting node %s: %w", nodeID, err)
 	}
-	done, res, err := r.reconcileOSImage(ctx, fc, fleetMachine, node)
+	image, err := r.reconcileOSImage(ctx, fc, fleetMachine, machine, node)
 	if err != nil {
 		return false, ctrl.Result{}, err
 	}
-	if !done {
+	if !image.ready {
 		cond := meta.FindStatusCondition(fleetMachine.Status.Conditions, infrav1.OSImageUpToDateCondition)
 		r.notReady(fleetMachine, cond.Reason, cond.Message)
 	}
-	return done, res, nil
-}
-
-// upgradeInPlace upgrades a provisioned machine whose spec.osImage changed, and reports whether
-// it is on its image. While the node installs the image and reboots, Ready keeps its value: the
-// machine is still provisioned, and OSImageUpToDate says what is happening.
-func (r *KairosFleetMachineReconciler) upgradeInPlace(ctx context.Context, fc fleet.Client, fleetMachine *infrav1.KairosFleetMachine, node *fleet.Node) (bool, ctrl.Result, error) {
-	if !ptr.Deref(fleetMachine.Status.Initialization.Provisioned, false) {
-		return true, ctrl.Result{}, nil
-	}
-	return r.reconcileOSImage(ctx, fc, fleetMachine, node)
+	return image.ready, image.result, nil
 }
 
 // reconcileDelete releases the claimed node and removes the finalizer. It returns
@@ -436,8 +433,14 @@ func (r *KairosFleetMachineReconciler) rebootFailed(ctx context.Context, fc flee
 // node reported the previous one failed. See retryNotBeforeAnnotation for why
 // this cannot be a RequeueAfter alone.
 func openRetryWindow(fleetMachine *infrav1.KairosFleetMachine, now time.Time, after time.Duration) {
+	openRetryWindowFor(fleetMachine, retryNotBeforeAnnotation, now, after)
+}
+
+// openRetryWindowFor is openRetryWindow for the retry window recorded in key, so
+// two kinds of command (the bootstrap commands, the upgrade) keep separate ones.
+func openRetryWindowFor(fleetMachine *infrav1.KairosFleetMachine, key string, now time.Time, after time.Duration) {
 	annotations.AddAnnotations(fleetMachine, map[string]string{
-		retryNotBeforeAnnotation: now.Add(after).UTC().Format(time.RFC3339),
+		key: now.Add(after).UTC().Format(time.RFC3339),
 	})
 }
 
@@ -445,7 +448,12 @@ func openRetryWindow(fleetMachine *infrav1.KairosFleetMachine, now time.Time, af
 // fresh command, or zero when no retry window is open. An unparseable value is
 // treated as expired rather than holding the machine forever.
 func retryWait(fleetMachine *infrav1.KairosFleetMachine, now time.Time) time.Duration {
-	v := fleetMachine.Annotations[retryNotBeforeAnnotation]
+	return retryWaitFor(fleetMachine, retryNotBeforeAnnotation, now)
+}
+
+// retryWaitFor is retryWait for the retry window recorded in key.
+func retryWaitFor(fleetMachine *infrav1.KairosFleetMachine, key string, now time.Time) time.Duration {
+	v := fleetMachine.Annotations[key]
 	if v == "" {
 		return 0
 	}
@@ -494,10 +502,27 @@ func (r *KairosFleetMachineReconciler) rejoinedAfterReboot(fleetMachine *infrav1
 // recently created command of that kind. Matching the first entry instead would
 // let one early failure shadow every later success, permanently.
 func (r *KairosFleetMachineReconciler) commandState(ctx context.Context, fc fleet.Client, nodeID, cmdID, name string) (completed, failed bool, failMsg string) {
+	latest := r.findCommand(ctx, fc, nodeID, cmdID, name)
+	if latest == nil {
+		return false, false, ""
+	}
+
+	switch latest.Phase {
+	case fleet.CommandPhaseCompleted:
+		return true, false, ""
+	case fleet.CommandPhaseFailed, fleet.CommandPhaseExpired:
+		return false, true, latest.Result
+	}
+	return false, false, ""
+}
+
+// findCommand returns the command commandState reads the outcome of, or nil when
+// there is none or the list could not be read. A transient list error counts as
+// "not found yet"; the caller requeues.
+func (r *KairosFleetMachineReconciler) findCommand(ctx context.Context, fc fleet.Client, nodeID, cmdID, name string) *fleet.Command {
 	cmds, err := fc.GetCommands(ctx, nodeID)
 	if err != nil {
-		// Treat a transient list error as "not yet completed"; the caller requeues.
-		return false, false, ""
+		return nil
 	}
 
 	var latest *fleet.Command
@@ -517,17 +542,7 @@ func (r *KairosFleetMachineReconciler) commandState(ctx context.Context, fc flee
 			latest = cmd
 		}
 	}
-	if latest == nil {
-		return false, false, ""
-	}
-
-	switch latest.Phase {
-	case fleet.CommandPhaseCompleted:
-		return true, false, ""
-	case fleet.CommandPhaseFailed, fleet.CommandPhaseExpired:
-		return false, true, latest.Result
-	}
-	return false, false, ""
+	return latest
 }
 
 // newerCommand reports whether a was created after b. A command AuroraBoot did not

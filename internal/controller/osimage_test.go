@@ -18,14 +18,18 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1 "github.com/kairos-io/cluster-api-provider-kairos-fleet/api/v1alpha1"
@@ -88,8 +92,26 @@ func claimedFixture(image *infrav1.OSImage) []client.Object {
 	})
 }
 
-// provisionedFixture is a machine whose node joined after its bootstrap reboot.
+// withMachine edits the fixture's Machine.
+func withMachine(objs []client.Object, edit func(m *clusterv1.Machine)) []client.Object {
+	for _, o := range objs {
+		if m, ok := o.(*clusterv1.Machine); ok {
+			edit(m)
+		}
+	}
+	return objs
+}
+
+// provisionedFixture is a machine whose node joined after its bootstrap reboot, and
+// which Cluster API is updating in place, so its node may be upgraded.
 func provisionedFixture(image *infrav1.OSImage) []client.Object {
+	return withFleetMachine(unrequestedFixture(image), func(kfm *infrav1.KairosFleetMachine) {
+		kfm.Annotations[clusterv1.UpdateInProgressAnnotation] = ""
+	})
+}
+
+// unrequestedFixture is provisionedFixture with no owner having started an update.
+func unrequestedFixture(image *infrav1.OSImage) []client.Object {
 	return withFleetMachine(testFixture(true), func(kfm *infrav1.KairosFleetMachine) {
 		kfm.Annotations = map[string]string{
 			infrav1.NodeIDAnnotation:     testNodeID,
@@ -254,22 +276,434 @@ func TestOSImage_IgnoresAFailureFromAnEarlierUpgrade(t *testing.T) {
 	}
 }
 
-func TestOSImage_ReportsAnUpgradeTheNodeRefused(t *testing.T) {
+// upgradeCommands is a GetCommandsFunc reporting the fake upgrade command in phase.
+func upgradeCommands(phase, result string) func(context.Context, string) ([]fleet.Command, error) {
+	return func(context.Context, string) ([]fleet.Command, error) {
+		return []fleet.Command{{ID: "fake-upgrade", Command: fleet.CommandUpgrade, Phase: phase, Result: result}}, nil
+	}
+}
+
+func expireUpgradeRetryWindow(t *testing.T, c client.Client) {
+	t.Helper()
+	kfm := getKFM(t, c)
+	if kfm.Annotations[upgradeRetryNotBeforeAnnotation] == "" {
+		t.Fatalf("expected a refused upgrade to open a retry window, annotations: %v", kfm.Annotations)
+	}
+	kfm.Annotations[upgradeRetryNotBeforeAnnotation] = time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
+	if err := c.Update(context.Background(), kfm); err != nil {
+		t.Fatalf("expiring the retry window: %v", err)
+	}
+}
+
+func setOSImage(t *testing.T, c client.Client, image *infrav1.OSImage) {
+	t.Helper()
+	kfm := getKFM(t, c)
+	kfm.Spec.OSImage = image
+	if err := c.Update(context.Background(), kfm); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+}
+
+func TestOSImage_RetriesAnUpgradeTheNodeRefusedAfterAPause(t *testing.T) {
+	for _, tc := range []struct {
+		phase, result, wantInMessage, notInMessage string
+	}{
+		{fleet.CommandPhaseFailed, "command not allowed", "refused or could not install it: command not allowed", ""},
+		{fleet.CommandPhaseExpired, "", "expired before the node picked it up", "refused"},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			node := newReportedNode(testImageV1)
+			fc := &fleet.FakeClient{GetNodeFunc: node.get, GetCommandsFunc: upgradeCommands(tc.phase, tc.result)}
+			r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+
+			reconcileKFM(t, r)
+			res := reconcileKFM(t, r)
+			cond := osImageCondition(t, getKFM(t, c))
+			if cond == nil || cond.Reason != infrav1.OSImageUpgradingReason || !strings.Contains(cond.Message, tc.wantInMessage) ||
+				(tc.notInMessage != "" && strings.Contains(cond.Message, tc.notInMessage)) {
+				t.Fatalf("OSImageUpToDate = %+v, want reason %s naming %q", cond, infrav1.OSImageUpgradingReason, tc.wantInMessage)
+			}
+			if res.RequeueAfter <= 0 {
+				t.Fatalf("no requeue after a refused upgrade: AuroraBoot is not watched")
+			}
+
+			// Not again inside the retry window.
+			reconcileKFM(t, r)
+			if len(fc.Upgrades) != 1 {
+				t.Fatalf("upgrade sent again inside the retry window: %+v", fc.Upgrades)
+			}
+
+			fc.GetCommandsFunc = upgradeCommands(fleet.CommandPhasePending, "")
+			expireUpgradeRetryWindow(t, c)
+			reconcileKFM(t, r)
+			if len(fc.Upgrades) != 2 {
+				t.Fatalf("expected the upgrade sent again after the retry window, got %+v", fc.Upgrades)
+			}
+			if cond := osImageCondition(t, getKFM(t, c)); cond == nil || cond.Reason != infrav1.OSImageUpgradingReason {
+				t.Fatalf("OSImageUpToDate = %+v, want reason %s", cond, infrav1.OSImageUpgradingReason)
+			}
+		})
+	}
+}
+
+func TestOSImage_IgnoresALeadingVInTheVersion(t *testing.T) {
+	node := newReportedNode("v4.1.2")
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, claimedFixture(osImage("4.1.2", "oci:registry.example/kairos:v4.1.2")))
+
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 0 || len(fc.Applies) != 1 {
+		t.Fatalf("upgrades %+v, applies %+v; want none and one", fc.Upgrades, fc.Applies)
+	}
+	if cond := osImageCondition(t, getKFM(t, c)); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("OSImageUpToDate = %+v, want True", cond)
+	}
+}
+
+func TestOSImage_FailsAnUpgradeThatEndsOnAnotherVersion(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+	reconcileKFM(t, r)
+
+	// AuroraBoot has the upgrade done and the node is on its active slot, but the
+	// image reports another version than osImage.version says.
+	now := time.Now()
+	node.set(func(n *fleet.Node) {
+		n.OSRelease[fleet.OSReleaseVersion] = "v2.0.0-rc1"
+		n.UpgradeState = fleet.UpgradeStateDone
+		n.UpgradeRequestedAt = &now
+		n.LastUpgrade = &now
+	})
+	reconcileKFM(t, r)
+	reconcileKFM(t, r)
+	cond := osImageCondition(t, getKFM(t, c))
+	if cond == nil || cond.Reason != infrav1.OSImageUpgradeFailedReason ||
+		!strings.Contains(cond.Message, "reports version v2.0.0-rc1 after the upgrade, expected v2.0.0") {
+		t.Fatalf("OSImageUpToDate = %+v, want reason %s naming both versions", cond, infrav1.OSImageUpgradeFailedReason)
+	}
+	if len(fc.Upgrades) != 1 {
+		t.Fatalf("upgrade that ended on another version sent again: %+v", fc.Upgrades)
+	}
+}
+
+func TestOSImage_WaitsForARunningUpgradeBeforeSendingTheNext(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+	reconcileKFM(t, r)
+
+	sentAt := time.Now()
+	node.set(func(n *fleet.Node) {
+		n.UpgradeState = fleet.UpgradeStatePending
+		n.UpgradeRequestedAt = &sentAt
+	})
+	setOSImage(t, c, osImage("v2.0.1", "oci:registry.example/kairos:v2.0.1"))
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 1 {
+		t.Fatalf("second upgrade sent while the first was running: %+v", fc.Upgrades)
+	}
+	kfm := getKFM(t, c)
+	if cond := osImageCondition(t, kfm); cond == nil || cond.Reason != infrav1.OSImageUpgradingReason ||
+		!strings.Contains(cond.Message, "Waiting for the upgrade to v2.0.0 to finish") {
+		t.Fatalf("OSImageUpToDate = %+v, want a wait for the running upgrade", cond)
+	}
+	if !meta.IsStatusConditionTrue(kfm.Status.Conditions, clusterv1.ReadyCondition) {
+		t.Fatalf("Ready changed while the node installs its image: %+v", kfm.Status.Conditions)
+	}
+
+	// The first upgrade fails: the node falls back. That is not the second
+	// upgrade's failure, even though AuroraBoot's record is within the skew window.
+	node.set(func(n *fleet.Node) {
+		n.UpgradeState = fleet.UpgradeStateFailed
+		n.BootState = fleet.BootStatePassive
+	})
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 2 || fc.Upgrades[1].Source != "oci:registry.example/kairos:v2.0.1" {
+		t.Fatalf("expected the second upgrade once the first ended, got %+v", fc.Upgrades)
+	}
+	reconcileKFM(t, r)
+	if cond := osImageCondition(t, getKFM(t, c)); cond == nil || cond.Reason != infrav1.OSImageUpgradingReason {
+		t.Fatalf("OSImageUpToDate = %+v: the first upgrade's failure was counted against the second", cond)
+	}
+
+	// AuroraBoot records the second upgrade, and the node comes back on it.
+	second := time.Now().Add(time.Second)
+	node.set(func(n *fleet.Node) {
+		n.UpgradeState = fleet.UpgradeStateDone
+		n.UpgradeRequestedAt = &second
+		n.BootState = fleet.BootStateActive
+		n.OSRelease[fleet.OSReleaseVersion] = "v2.0.1"
+	})
+	reconcileKFM(t, r)
+	if cond := osImageCondition(t, getKFM(t, c)); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("OSImageUpToDate = %+v, want True", cond)
+	}
+}
+
+func TestOSImage_StopsWhenOSImageIsRemovedMidUpgrade(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
+	reconcileKFM(t, r)
+
+	setOSImage(t, c, nil)
+	node.set(func(n *fleet.Node) { n.Phase = fleet.PhaseOffline })
+	reconcileKFM(t, r)
+	kfm := getKFM(t, c)
+	if osImageCondition(t, kfm) != nil {
+		t.Fatalf("OSImageUpToDate kept with no image asked for")
+	}
+	for _, key := range []string{upgradeVersionAnnotation, upgradeRequestedAtAnnotation, upgradeStartedAtAnnotation, upgradeCommandIDAnnotation} {
+		if _, ok := kfm.Annotations[key]; ok {
+			t.Fatalf("upgrade bookkeeping %s left after osImage was removed: %v", key, kfm.Annotations)
+		}
+	}
+	// With no upgrade to wait for, an Offline node is reported as it is.
+	if meta.IsStatusConditionTrue(kfm.Status.Conditions, clusterv1.ReadyCondition) {
+		t.Fatalf("Ready still True for an Offline node once no upgrade runs: %+v", kfm.Status.Conditions)
+	}
+}
+
+func TestOSImage_ReportsAFailedUpgradeRequest(t *testing.T) {
 	node := newReportedNode(testImageV1)
 	fc := &fleet.FakeClient{
 		GetNodeFunc: node.get,
-		GetCommandsFunc: func(context.Context, string) ([]fleet.Command, error) {
-			return []fleet.Command{{ID: "fake-upgrade", Command: fleet.CommandUpgrade, Phase: fleet.CommandPhaseFailed,
-				Result: "command not allowed"}}, nil
+		UpgradeFunc: func(context.Context, string, string) (*fleet.Command, error) {
+			return nil, errors.New("connection refused")
 		},
 	}
 	r, c := newReconciler(t, fc, provisionedFixture(osImage(testImageV2, testSourceV2)))
 
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNS, Name: "kfm"},
+	}); err == nil {
+		t.Fatalf("expected the failed upgrade request to be returned")
+	}
+	kfm := getKFM(t, c)
+	if kfm.Annotations[upgradeVersionAnnotation] != "" {
+		t.Fatalf("an upgrade that was never queued is on record: %v", kfm.Annotations)
+	}
+	if cond := osImageCondition(t, kfm); cond == nil || !strings.Contains(cond.Message, "connection refused") {
+		t.Fatalf("OSImageUpToDate = %+v, want the request's error", cond)
+	}
+
+	fc.UpgradeFunc = nil
 	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 2 || getKFM(t, c).Annotations[upgradeVersionAnnotation] != testImageV2 {
+		t.Fatalf("expected the upgrade sent on the next reconcile, got %+v", fc.Upgrades)
+	}
+}
+
+func TestOSImage_FailsAnUpgradeThatPassesItsDeadline(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	node.set(func(n *fleet.Node) { n.Phase = fleet.PhaseOffline })
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	started := time.Now().Add(-upgradeTimeout - time.Minute).UTC().Format(time.RFC3339)
+	r, c := newReconciler(t, fc, withFleetMachine(provisionedFixture(osImage(testImageV2, testSourceV2)), func(kfm *infrav1.KairosFleetMachine) {
+		kfm.Annotations[upgradeVersionAnnotation] = testImageV2
+		kfm.Annotations[upgradeRequestedAtAnnotation] = started
+		kfm.Annotations[upgradeStartedAtAnnotation] = started
+		kfm.Annotations[upgradeCommandIDAnnotation] = "fake-upgrade"
+	}))
+
+	res := reconcileKFM(t, r)
+	kfm := getKFM(t, c)
+	cond := osImageCondition(t, kfm)
+	if cond == nil || cond.Reason != infrav1.OSImageUpgradeFailedReason || !strings.Contains(cond.Message, "did not finish within") {
+		t.Fatalf("OSImageUpToDate = %+v, want reason %s for the deadline", cond, infrav1.OSImageUpgradeFailedReason)
+	}
+	// Offline tracking is back: the node is down, so the machine is not Ready.
+	if ready := meta.FindStatusCondition(kfm.Status.Conditions, clusterv1.ReadyCondition); ready == nil ||
+		ready.Status != metav1.ConditionFalse || ready.Reason != "WaitingForNodeRejoin" {
+		t.Fatalf("Ready = %+v, want False WaitingForNodeRejoin", ready)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("no requeue after the deadline")
+	}
+	if len(fc.Upgrades) != 0 {
+		t.Fatalf("upgrade sent again after its deadline: %+v", fc.Upgrades)
+	}
+
+	// Once it is back it is Ready, still UpgradeFailed, and not upgraded again.
+	node.set(func(n *fleet.Node) { n.Phase = fleet.PhaseOnline })
 	reconcileKFM(t, r)
-	cond := osImageCondition(t, getKFM(t, c))
-	if cond == nil || cond.Reason != infrav1.OSImageUpgradeFailedReason {
+	kfm = getKFM(t, c)
+	if !meta.IsStatusConditionTrue(kfm.Status.Conditions, clusterv1.ReadyCondition) || len(fc.Upgrades) != 0 {
+		t.Fatalf("Ready = %+v, upgrades %+v; want True and none", kfm.Status.Conditions, fc.Upgrades)
+	}
+	if cond := osImageCondition(t, kfm); cond == nil || cond.Reason != infrav1.OSImageUpgradeFailedReason {
 		t.Fatalf("OSImageUpToDate = %+v, want reason %s", cond, infrav1.OSImageUpgradeFailedReason)
+	}
+
+	// A new version starts a new upgrade.
+	setOSImage(t, c, osImage("v2.0.1", "oci:registry.example/kairos:v2.0.1"))
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 1 || fc.Upgrades[0].Source != "oci:registry.example/kairos:v2.0.1" {
+		t.Fatalf("expected an upgrade to the new version, got %+v", fc.Upgrades)
+	}
+	if cond := osImageCondition(t, getKFM(t, c)); cond == nil || cond.Reason != infrav1.OSImageUpgradingReason {
+		t.Fatalf("OSImageUpToDate = %+v, want reason %s", cond, infrav1.OSImageUpgradingReason)
+	}
+}
+
+func TestOSImage_DoesNotUpgradeWhenAuroraBootReportsNoOSState(t *testing.T) {
+	node := newReportedNode("")
+	node.set(func(n *fleet.Node) {
+		n.BootState = ""
+		n.OSRelease = nil
+	})
+	fc := &fleet.FakeClient{GetNodeFunc: node.get}
+	r, c := newReconciler(t, fc, claimedFixture(osImage(testImageV2, testSourceV2)))
+
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 0 {
+		t.Fatalf("upgrade sent to a node whose version AuroraBoot does not report: %+v", fc.Upgrades)
+	}
+	if len(fc.Applies) != 1 {
+		t.Fatalf("bootstrap held for a node whose version is not reported: %+v", fc.Applies)
+	}
+	cond := osImageCondition(t, getKFM(t, c))
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != infrav1.OSImageNotReportedReason ||
+		!strings.Contains(cond.Message, "v0.29.0") {
+		t.Fatalf("OSImageUpToDate = %+v, want reason %s naming the AuroraBoot needed", cond, infrav1.OSImageNotReportedReason)
+	}
+}
+
+func TestOSImage_HoldsAnUpgradeNoOwnerStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		controlPlane bool
+		annotate     map[string]string
+		wantUpgrade  bool
+	}{
+		{name: "worker without an in-place update"},
+		{name: "control plane without its annotation", controlPlane: true,
+			annotate: map[string]string{clusterv1.UpdateInProgressAnnotation: ""}},
+		{name: "control plane updating in place", controlPlane: true,
+			annotate: map[string]string{controlPlaneInPlaceUpdateAnnotation: "v1.36.1"}, wantUpgrade: true},
+		{name: "worker the Machine says is updating", annotate: map[string]string{clusterv1.UpdateInProgressAnnotation: ""}, wantUpgrade: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newReportedNode(testImageV1)
+			fc := &fleet.FakeClient{GetNodeFunc: node.get}
+			objs := withMachine(unrequestedFixture(osImage(testImageV2, testSourceV2)), func(m *clusterv1.Machine) {
+				if tc.controlPlane {
+					m.Labels[clusterv1.MachineControlPlaneLabel] = ""
+				}
+				m.Annotations = tc.annotate
+			})
+			r, c := newReconciler(t, fc, objs)
+
+			reconcileKFM(t, r)
+			kfm := getKFM(t, c)
+			cond := osImageCondition(t, kfm)
+			if tc.wantUpgrade {
+				if len(fc.Upgrades) != 1 {
+					t.Fatalf("expected an upgrade, got %+v", fc.Upgrades)
+				}
+				return
+			}
+			if len(fc.Upgrades) != 0 {
+				t.Fatalf("node upgraded with no owner asking: %+v", fc.Upgrades)
+			}
+			if cond == nil || cond.Reason != infrav1.OSImageWaitingForOwnerReason {
+				t.Fatalf("OSImageUpToDate = %+v, want reason %s", cond, infrav1.OSImageWaitingForOwnerReason)
+			}
+			if !meta.IsStatusConditionTrue(kfm.Status.Conditions, clusterv1.ReadyCondition) {
+				t.Fatalf("a held upgrade changed Ready: %+v", kfm.Status.Conditions)
+			}
+		})
+	}
+}
+
+// TestOSImage_UpgradesBeforeJoinThenBootstraps drives a newly claimed node through
+// its upgrade, the bootstrap apply, the reboot and the rejoin.
+func TestOSImage_UpgradesBeforeJoinThenBootstraps(t *testing.T) {
+	node := newReportedNode(testImageV1)
+	var mu sync.Mutex
+	cmds := []fleet.Command{}
+	setPhase := func(id, phase string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := range cmds {
+			if cmds[i].ID == id {
+				cmds[i].Phase = phase
+			}
+		}
+	}
+	fc := &fleet.FakeClient{
+		GetNodeFunc: node.get,
+		GetCommandsFunc: func(context.Context, string) ([]fleet.Command, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]fleet.Command(nil), cmds...), nil
+		},
+		UpgradeFunc: func(context.Context, string, string) (*fleet.Command, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cmds = append(cmds, fleet.Command{ID: "up-1", Command: fleet.CommandUpgrade, Phase: fleet.CommandPhasePending})
+			return &cmds[len(cmds)-1], nil
+		},
+		ApplyCloudConfigFunc: func(context.Context, string, string) (*fleet.Command, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cmds = append(cmds, fleet.Command{ID: "apply-1", Command: fleet.CommandApplyCloudConfig, Phase: fleet.CommandPhasePending})
+			return &cmds[len(cmds)-1], nil
+		},
+	}
+	r, c := newReconciler(t, fc, claimedFixture(osImage(testImageV2, testSourceV2)))
+
+	reconcileKFM(t, r)
+	if len(fc.Upgrades) != 1 || len(fc.Applies) != 0 {
+		t.Fatalf("upgrades %+v, applies %+v; want one and none", fc.Upgrades, fc.Applies)
+	}
+	if ready := meta.FindStatusCondition(getKFM(t, c).Status.Conditions, clusterv1.ReadyCondition); ready == nil ||
+		ready.Reason != infrav1.OSImageUpgradingReason {
+		t.Fatalf("Ready = %+v, want reason %s before the join", ready, infrav1.OSImageUpgradingReason)
+	}
+
+	// The node installs the image and reboots.
+	setPhase("up-1", fleet.CommandPhaseCompleted)
+	upAt := time.Now()
+	node.set(func(n *fleet.Node) {
+		n.Phase = fleet.PhaseOffline
+		n.UpgradeState = fleet.UpgradeStatePending
+		n.UpgradeRequestedAt = &upAt
+	})
+	reconcileKFM(t, r)
+	if len(fc.Applies) != 0 || len(fc.Upgrades) != 1 {
+		t.Fatalf("upgrades %+v, applies %+v during the upgrade reboot", fc.Upgrades, fc.Applies)
+	}
+
+	node.set(func(n *fleet.Node) {
+		n.Phase = fleet.PhaseOnline
+		n.UpgradeState = fleet.UpgradeStateDone
+		n.OSRelease[fleet.OSReleaseVersion] = testImageV2
+	})
+	reconcileKFM(t, r)
+	if len(fc.Applies) != 1 {
+		t.Fatalf("expected the bootstrap cloud-config once the node runs its image, got %+v", fc.Applies)
+	}
+
+	setPhase("apply-1", fleet.CommandPhaseCompleted)
+	reconcileKFM(t, r)
+	if len(fc.Reboots) != 1 {
+		t.Fatalf("expected a reboot to apply the cloud-config, got %+v", fc.Reboots)
+	}
+
+	// The node comes back: its heartbeat is newer than the reboot request.
+	reconcileKFM(t, r)
+	kfm := getKFM(t, c)
+	if !ptr.Deref(kfm.Status.Initialization.Provisioned, false) ||
+		!meta.IsStatusConditionTrue(kfm.Status.Conditions, clusterv1.ReadyCondition) {
+		t.Fatalf("machine not provisioned and Ready after the rejoin: %+v", kfm.Status)
+	}
+	if cond := osImageCondition(t, kfm); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("OSImageUpToDate = %+v, want True", cond)
+	}
+	if len(fc.Upgrades) != 1 {
+		t.Fatalf("node upgraded again after the join: %+v", fc.Upgrades)
 	}
 }
 

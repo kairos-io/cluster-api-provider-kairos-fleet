@@ -43,25 +43,46 @@ const (
 	// OSImageUpgradingReason: an upgrade to spec.osImage was sent and the node has not
 	// come back on it yet.
 	OSImageUpgradingReason = "Upgrading"
-	// OSImageUpgradeFailedReason: the upgrade failed on the node, or the node booted its
-	// previous image from the passive slot. The controller does not send that upgrade
-	// again; a new spec.osImage.version starts another.
+	// OSImageUpgradeFailedReason: the node came back from its passive slot, reported
+	// another version than spec.osImage.version once AuroraBoot had the upgrade done, or
+	// the upgrade did not finish within the controller's deadline. The controller does
+	// not send that upgrade again; a new spec.osImage.version starts another. A command
+	// the node refused, or one that failed or expired before it ran, is not a failure
+	// yet: it is sent again after a pause, under Upgrading, until the deadline.
 	OSImageUpgradeFailedReason = "UpgradeFailed"
+	// OSImageNotReportedReason: AuroraBoot does not report the node's boot slot and
+	// Kairos version, so the controller cannot tell what the node runs and does not
+	// upgrade it. Older AuroraBoot releases do not report them.
+	OSImageNotReportedReason = "OSVersionNotReported"
+	// OSImageWaitingForOwnerReason: spec.osImage changed on a machine whose node has
+	// joined its cluster, and its owner has not started an in-place update. The
+	// controller upgrades such a node only when its control plane, or Cluster API for
+	// a MachineDeployment, starts the update.
+	OSImageWaitingForOwnerReason = "WaitingForOwner"
 )
 
 // OSImage is a Kairos image for a node to run.
 type OSImage struct {
 	// source names the image in the Kairos agent's upgrade source format, such as
-	// "oci:quay.io/example/kairos-k0s:v1.2.3".
+	// "oci:quay.io/example/kairos-k0s:v1.2.3". Only registry images are accepted, with
+	// the oci: or docker: scheme: the agent's other schemes (dir:, file:, ocifile:)
+	// name paths on the node, and a reference with no scheme is read differently by
+	// different agents. A digest (oci:registry/image@sha256:...) pins the image.
 	// +required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self.startsWith('oci:') || self.startsWith('docker:')",message="source must be a registry image with the oci: or docker: scheme"
+	// +kubebuilder:validation:XValidation:rule="!self.contains(' ')",message="source must not contain spaces"
 	Source string `json:"source"`
 
 	// version is the KAIROS_VERSION the image reports in its os-release, the version it
 	// was built with. A node reports its version but not the image it runs, so the
-	// controller compares versions: each image must carry its own.
+	// controller compares versions: each image must carry its own. A leading "v" does
+	// not matter: "4.1.2" and "v4.1.2" are the same version.
 	// +required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._+-]*$`
 	Version string `json:"version"`
 }
 
