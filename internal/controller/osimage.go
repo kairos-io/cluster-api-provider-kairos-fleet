@@ -48,6 +48,10 @@ const (
 	// the value says who set it: a skip-remediation someone set again after the
 	// controller did no longer has this value, and is left in place.
 	skipRemediationValue = "kairos-fleet-os-upgrade"
+
+	// markerValue is the value of the marker annotations whose presence is what
+	// counts: upgradeFailedAnnotation and skipRemediationOwnerAnnotation.
+	markerValue = "true"
 )
 
 const (
@@ -214,7 +218,7 @@ func (r *KairosFleetMachineReconciler) reconcileOSImageState(ctx context.Context
 			switch progress {
 			case upgradeFailedForGood:
 				log.Info("Node upgrade failed", "nodeID", node.ID, "version", want.Version, "reason", why)
-				annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: "true"})
+				annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: markerValue})
 				r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageUpgradeFailedReason,
 					fmt.Sprintf("The upgrade to %s failed: %s. The node runs %s from its %s slot. "+
 						"It is not sent again until spec.osImage.version changes", want.Version, why,
@@ -243,7 +247,7 @@ func (r *KairosFleetMachineReconciler) reconcileOSImageState(ctx context.Context
 		// counts, so a node that keeps refusing ends in UpgradeFailed.
 		if startedAt, err := time.Parse(time.RFC3339, fleetMachine.Annotations[upgradeStartedAtAnnotation]); err == nil &&
 			now.After(startedAt.Add(upgradeTimeout)) {
-			annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: "true"})
+			annotations.AddAnnotations(fleetMachine, map[string]string{upgradeFailedAnnotation: markerValue})
 			r.setOSImageCondition(fleetMachine, metav1.ConditionFalse, infrav1.OSImageUpgradeFailedReason,
 				fmt.Sprintf("The upgrade to %s did not run within %s: the node kept refusing it or AuroraBoot could not deliver it. "+
 					"It is not sent again until spec.osImage.version changes", want.Version, upgradeTimeout))
@@ -532,7 +536,7 @@ func (r *KairosFleetMachineReconciler) holdRemediation(ctx context.Context, mach
 	orig := machine.DeepCopy()
 	annotations.AddAnnotations(machine, map[string]string{
 		clusterv1.MachineSkipRemediationAnnotation: skipRemediationValue,
-		skipRemediationOwnerAnnotation:             "true",
+		skipRemediationOwnerAnnotation:             markerValue,
 	})
 	if err := r.Patch(ctx, machine, client.MergeFrom(orig)); err != nil {
 		return fmt.Errorf("setting %s on Machine %s: %w", clusterv1.MachineSkipRemediationAnnotation, machine.Name, err)
