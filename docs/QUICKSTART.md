@@ -201,6 +201,7 @@ kubectl get kairosfleetmachines -n demo -w
 | `AuroraBootConnectionIncomplete` | The connection cannot work as written: the `KairosFleetCluster` has no `auroraboot.url`, or the admin-token Secret has no `token` key. Waiting does not fix it; edit the `KairosFleetCluster` or the Secret. The condition message names which. |
 | `GroupNotFound` | `spec.group` does not match any AuroraBoot group by name or ID. Not terminal: create the group or fix the name and the machine picks it up on the next reconcile. |
 | `WaitingForCapacity` | The target group has no unclaimed nodes. Enroll more nodes in AuroraBoot or free one up. |
+| `AuroraBootRequestFailed` | A group lookup, claim or apply-cloud-config request to AuroraBoot failed, for example because AuroraBoot is unreachable or returned a server error. The message carries the error. Not terminal: the controller retries with backoff. |
 | `NodeClaimed` | A node has been claimed; applying its bootstrap cloud-config next. |
 | `ApplyingCloudConfig` | The cloud-config has been handed to AuroraBoot and is being written to the node, or the controller is waiting for that write to complete. |
 | `CloudConfigFailed` | The apply-cloud-config command reported `Failed` or `Expired`, commonly because the node's AuroraBoot phonehome policy does not permit the command (see "AuroraBoot node enrolment prerequisite" above). Not terminal: the controller clears the applied-config marker and queues a fresh command about once a minute, so the machine moves on once the node accepts it. |

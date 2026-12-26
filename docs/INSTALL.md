@@ -32,6 +32,14 @@ not needed there.
   updates ([IN-PLACE-UPDATES.md](IN-PLACE-UPDATES.md)). `clusterctl init` installs it if it's missing.
 - AuroraBoot v0.27.0 or later, the first release with the group claim and
   release endpoints this provider calls.
+- For `spec.osImage` (upgrading nodes to a Kairos image): AuroraBoot v0.29.0
+  or later, or the AuroraBoot released with Kairos v4.6.0 or later, where
+  AuroraBoot is released with Kairos. These are the first releases that report
+  a node's boot slot, Kairos version and upgrade state. The node agent must
+  report its boot slot too (kairos-agent v2.31.0 or later), and the node must
+  allow `upgrade` in its `phonehome.allowed_commands`. With an older AuroraBoot
+  the provider does not upgrade nodes, and says so on the machine's
+  `OSImageUpToDate` condition. See [API.md](API.md#kairosfleetmachine).
 - AuroraBoot nodes enrolled with a `phonehome.allowed_commands` policy that
   permits `apply-cloud-config` and `reboot`, the two node commands this
   provider issues. AuroraBoot's install-agent enrolment script defaults to

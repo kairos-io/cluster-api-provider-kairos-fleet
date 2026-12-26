@@ -62,8 +62,8 @@ to re-run from any point:
 | --- | --- | --- |
 | Wait for bootstrap | `Machine.spec.bootstrap.dataSecretName` is not yet set | `WaitingForBootstrapData`. No requeue is scheduled; the watch on the owning `Machine` reconciles again when the field is set. |
 | Resolve the AuroraBoot connection | The `KairosFleetCluster` is missing, or its connection is unusable | Requeue (15 seconds when the `KairosFleetCluster` is missing, otherwise 30 seconds) with a reason that names the cause: `WaitingForClusterInfrastructure` (no `KairosFleetCluster` yet, or a Secret read that can clear on its own), `WaitingForAuroraBootSecret` (the admin-token Secret does not exist yet) or `AuroraBootConnectionIncomplete` (no `auroraboot.url`, or a Secret with no `token`, which needs an edit). The message names the cause and is also logged. None of these sets `status.failureReason`. Any other failure to read the `KairosFleetCluster` is returned as an error and retried with backoff. |
-| Claim | No `node-id` annotation yet | Resolve `spec.group` (a name or an ID) to the group's ID, then claim a node from it using the KairosFleetMachine's UID as the claim key, so a retried reconcile finds the same node instead of claiming a second one. The key is recorded in the `claim-key` annotation, because a UID does not survive `clusterctl move` or a backup and restore. A group that does not resolve requeues (30 seconds) as `GroupNotFound`; no capacity in the resolved group requeues (30 seconds) as `WaitingForCapacity`. Neither is an error. Any other failure of the group or claim call is returned as an error and retried with backoff. |
-| Apply cloud-config | Node claimed, config not yet applied | Read the `value` key of the Secret named by `Machine.spec.bootstrap.dataSecretName` and hand it to AuroraBoot unmodified as an apply-cloud-config command. AuroraBoot stages the config on the node under `/oem`; it does not reboot on its own. A Secret that is missing or has no `value` key is returned as an error and retried with backoff. |
+| Claim | No `node-id` annotation yet | Resolve `spec.group` (a name or an ID) to the group's ID, then claim a node from it using the KairosFleetMachine's UID as the claim key, so a retried reconcile finds the same node instead of claiming a second one. The key is recorded in the `claim-key` annotation, because a UID does not survive `clusterctl move` or a backup and restore. A group that does not resolve requeues (30 seconds) as `GroupNotFound`; no capacity in the resolved group requeues (30 seconds) as `WaitingForCapacity`. Neither is an error. Any other failure of the group or claim call sets `AuroraBootRequestFailed` with the error as the message, and is returned as an error and retried with backoff. |
+| Apply cloud-config | Node claimed, config not yet applied | Read the `value` key of the Secret named by `Machine.spec.bootstrap.dataSecretName` and hand it to AuroraBoot unmodified as an apply-cloud-config command. AuroraBoot stages the config on the node under `/oem`; it does not reboot on its own. A failed request sets `AuroraBootRequestFailed` and is retried with backoff. A Secret that is missing or has no `value` key is returned as an error and retried with backoff. |
 | Reboot | The apply-cloud-config command reports `Completed` | Issue a reboot command and record both the time it was requested and the command's ID. |
 | Wait for rejoin | Reboot issued | Poll the node; it has rejoined once its phase is `Online` and its last heartbeat is newer than the recorded reboot time. Using heartbeat-after-reboot rather than a phase transition means a reconcile that misses the transient `Offline` window still detects the rejoin correctly. While it has not rejoined but still reports `Online`, read the reboot command back: a `Failed` or `Expired` reboot is retried like a rejected apply, because waiting for a boot the node refused to perform never ends. A node that is not `Online` is left to finish rebooting. |
 | Provisioned | Rejoin confirmed | Set `status.addresses`, `spec.providerID`, `status.initialization.provisioned = true`, and the `Ready` condition. |
@@ -115,7 +115,10 @@ AuroraBoot, then sets `status.initialization.provisioned = true` once
 `spec.controlPlaneEndpoint.host` is set. Until then its `Ready` condition
 reason is `AuroraBootConnectionNotReady` or `WaitingForControlPlaneEndpoint`.
 It owns no external infrastructure of its own, since nodes are claimed and
-released per machine, so its own delete path only removes its finalizer.
+released per machine. On delete it keeps its finalizer while any
+`KairosFleetMachine` labelled with its Cluster's name
+(`cluster.x-k8s.io/cluster-name`) is left, so those machines can still reach
+AuroraBoot to release their nodes, and removes it once none remains.
 
 ## providerID
 
@@ -173,10 +176,12 @@ decommissioning). This provider never sends it: v0.1 always releases. A
 a call to the AuroraBoot server, not a command to the node, so it needs no
 node permission.
 
-The release is best effort. The `KairosFleetCluster` removes its own finalizer
-as soon as it is deleted, so it and its admin-token Secret can already be gone
-while machines are still terminating, and then no release is possible from any
-later reconcile either. Deletion proceeds in that case rather than stranding
+The release is best effort. The `KairosFleetCluster` waits for the machines
+of its Cluster before it goes away, but nothing holds back its admin-token
+Secret, and a machine without the `cluster.x-k8s.io/cluster-name` label does
+not hold back the `KairosFleetCluster`. Either can already be gone while a
+machine is still terminating, and then no release is possible from any later
+reconcile either. Deletion proceeds in that case rather than stranding
 the Machine, and the Cluster behind it, in `Terminating`. A read error that is
 not a NotFound is different: it can clear on the next attempt, so the
 reconcile fails and retries instead of removing the finalizer and leaving the

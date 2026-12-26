@@ -47,6 +47,7 @@ type KairosFleetClusterReconciler struct {
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetclusters/finalizers,verbs=update
+// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kairosfleetmachines,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters;clusters/status,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
@@ -91,9 +92,20 @@ func (r *KairosFleetClusterReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	if !fleetCluster.DeletionTimestamp.IsZero() {
-		// The InfraCluster owns no external infrastructure of its own (per-machine
-		// nodes are released by the KairosFleetMachine controller), so there is
-		// nothing to tear down here.
+		// The InfraCluster owns no external infrastructure of its own, but every
+		// KairosFleetMachine of the cluster releases its node through the AuroraBoot
+		// connection defined here. Keep the finalizer until none of them is left, so
+		// a machine deleted alongside the cluster can still reach AuroraBoot. The
+		// watch on KairosFleetMachine re-runs this once the last one is gone.
+		machines := &infrav1.KairosFleetMachineList{}
+		if err := r.List(ctx, machines, client.InNamespace(fleetCluster.Namespace),
+			client.MatchingLabels{clusterv1.ClusterNameLabel: cluster.Name}); err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(machines.Items) > 0 {
+			log.Info("Waiting for KairosFleetMachines to be deleted", "count", len(machines.Items))
+			return ctrl.Result{}, nil
+		}
 		controllerutil.RemoveFinalizer(fleetCluster, infrav1.KairosFleetClusterFinalizer)
 		return ctrl.Result{}, nil
 	}
@@ -153,7 +165,30 @@ func (r *KairosFleetClusterReconciler) SetupWithManager(mgr ctrl.Manager) error 
 					context.Background(), infrav1.GroupVersion.WithKind("KairosFleetCluster"), mgr.GetClient(), &infrav1.KairosFleetCluster{}),
 			),
 		).
+		Watches(
+			&infrav1.KairosFleetMachine{},
+			handler.EnqueueRequestsFromMapFunc(r.fleetMachineToFleetCluster),
+		).
 		Complete(r)
+}
+
+// fleetMachineToFleetCluster maps a KairosFleetMachine to the KairosFleetCluster
+// of its Cluster, found through the cluster-name label and the Cluster's
+// infrastructureRef.
+func (r *KairosFleetClusterReconciler) fleetMachineToFleetCluster(ctx context.Context, o client.Object) []ctrl.Request {
+	clusterName := o.GetLabels()[clusterv1.ClusterNameLabel]
+	if clusterName == "" {
+		return nil
+	}
+	cluster := &clusterv1.Cluster{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: o.GetNamespace(), Name: clusterName}, cluster); err != nil {
+		return nil
+	}
+	ref := cluster.Spec.InfrastructureRef
+	if ref.Kind != "KairosFleetCluster" || ref.APIGroup != infrav1.GroupVersion.Group || ref.Name == "" {
+		return nil
+	}
+	return []ctrl.Request{{NamespacedName: client.ObjectKey{Namespace: cluster.Namespace, Name: ref.Name}}}
 }
 
 // meta.SetStatusCondition wrapper that stamps ObservedGeneration.
